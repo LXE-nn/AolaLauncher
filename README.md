@@ -1,3 +1,4 @@
+本登录器非官方工具、与百田无关、仅供个人学习与兼容性研究、请勿商用与作弊
 
 ## 下载
 
@@ -42,3 +43,4 @@ Compress-Archive -Path dist-release\* -DestinationPath packaging\payload.zip -Fo
 本仓库以 **MPL-2.0** 发布，全文见 [`LICENSE`](LICENSE)。
 
 `AolaLauncher/upstream/ruffle/` 是 Ruffle 的修改版分支，遵循原项目的 MIT / Apache-2.0 双许可，许可文本见 [`AolaLauncher/upstream/ruffle/LICENSE.md`](AolaLauncher/upstream/ruffle/LICENSE.md)。本仓库对该分支的字形替换、窗口缩放、显示缓存、Spine 渲染、开发者面板等处做了修改。
+
