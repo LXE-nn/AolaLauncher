@@ -1,0 +1,21 @@
+# 构建产物
+/.tools/
+/release/
+/dist-single/
+/packages/
+/AolaLauncher/target/
+/AolaLauncher/dist/
+/AolaLauncher/dist-release/
+/AolaLauncher/dist-single/
+/AolaLauncher/packaging/payload.zip
+/AolaLauncher/packaging/build/
+/AolaLauncher/upstream/ruffle/target/
+/AolaLauncher/upstream/ruffle/.git/
+
+# 本地工作区数据
+/.workbuddy/
+
+# 运行日志与本地配置
+*.log
+*.pdb
+cfg.tmp

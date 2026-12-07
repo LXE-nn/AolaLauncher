@@ -1,0 +1,427 @@
+diff --git a/core/src/avm2/globals/flash/display/shader_job.rs b/core/src/avm2/globals/flash/display/shader_job.rs
+index 1021ec6..7ad4ee8 100644
+--- a/core/src/avm2/globals/flash/display/shader_job.rs
++++ b/core/src/avm2/globals/flash/display/shader_job.rs
+@@ -7,7 +7,7 @@ use crate::avm2::globals::slots::{
+     flash_display_shader_parameter as shader_parameter_slots,
+ };
+ use crate::avm2::parameters::ParametersExt;
+-use crate::avm2::{Activation, Error, Object, TObject as _, Value};
++use crate::avm2::{Activation, Avm2, Error, EventObject, Object, TObject as _, Value};
+ use crate::pixel_bender::PixelBenderTypeExt;
+ use crate::string::AvmString;
+ 
+@@ -360,5 +360,11 @@ pub fn start<'gc>(
+         }
+     }
+ 
++    // The renderer has written the result. Async callers observe it through COMPLETE.
++    if !wait_for_completion {
++        let complete_evt = EventObject::bare_default_event(activation.context, "complete");
++        Avm2::dispatch_event(activation.context, complete_evt, this.into());
++    }
++
+     Ok(Value::Undefined)
+ }
+diff --git a/desktop/build.rs b/desktop/build.rs
+index be36e8a..9340790 100644
+--- a/desktop/build.rs
++++ b/desktop/build.rs
+@@ -25,7 +25,8 @@ fn main() -> Result<(), Box<dyn Error>> {
+     // Note: We check CARGO_CFG_TARGET_OS rather than cfg! because build.rs
+     // runs on the host, not the target.
+     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS not set");
+-    if target_os == "windows" {
++    println!("cargo:rerun-if-env-changed=AOLA_SKIP_WINRES");
++    if target_os == "windows" && env::var_os("AOLA_SKIP_WINRES").is_none() {
+         set_windows_resource()?;
+     }
+ 
+diff --git a/frontend-utils/src/backends/navigator.rs b/frontend-utils/src/backends/navigator.rs
+index 798dfe5..6962c51 100644
+--- a/frontend-utils/src/backends/navigator.rs
++++ b/frontend-utils/src/backends/navigator.rs
+@@ -1,3 +1,4 @@
++mod asset_trace;
+ mod fetch;
+ 
+ use crate::backends::navigator::fetch::{Response, ResponseBody};
+@@ -27,6 +28,29 @@ use tokio::net::TcpStream;
+ use tracing::warn;
+ use url::{ParseError, Url};
+ 
++mod socket_preamble;
++mod flash_policy;
++
++async fn read_socket_preamble(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> (Vec<u8>, bool) {
++    let mut bytes = Vec::new();
++    let mut chunk = [0; 1024];
++    while bytes.len() < 8192 {
++        match tokio::time::timeout(Duration::from_millis(400), stream.read(&mut chunk)).await {
++            Ok(Ok(length)) if length > 0 => {
++                bytes.extend_from_slice(&chunk[..length]);
++                if socket_preamble::payload_offset(&bytes).is_some() {
++                    break;
++                }
++            }
++            _ => break,
++        }
++    }
++    let offset = socket_preamble::payload_offset(&bytes).unwrap_or(0);
++    let pending = bytes.split_off(offset);
++    tracing::info!(target: "aola_transport", "connected policy_bytes={} pending_bytes={}", offset, pending.len());
++    (pending, offset > 0)
++}
++
+ pub trait NavigatorInterface: Clone + Send + 'static {
+     fn navigate_to_website(&self, url: Url);
+ 
+@@ -194,6 +218,17 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+             }
+         };
+ 
++        if processed_url.scheme() == "https" && processed_url.host_str() == Some("aola.100bt.com")
++            && std::env::var("AOLA_START_URL").ok().as_deref() == Some(processed_url.as_str())
++            && let Some(file) = std::env::var_os("AOLA_START_FILE") {
++            let response: Box<dyn SuccessResponse> = Box::new(Response {
++                url: processed_url.to_string(), response_body: ResponseBody::File(std::fs::read(file)),
++                trace_id: None,
++                trace_asset: None,
++                text_encoding: None, status: 200, redirected: false,
++            });
++            return async_return(Ok(response));
++        }
+         let client = self.client.clone();
+ 
+         match processed_url.scheme() {
+@@ -214,6 +249,8 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+                     let response: Box<dyn SuccessResponse> = Box::new(Response {
+                         url: response_url.to_string(),
+                         response_body: ResponseBody::File(contents),
++                        trace_id: None,
++                        trace_asset: None,
+                         text_encoding: None,
+                         status: 0,
+                         redirected: false,
+@@ -240,7 +277,39 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+ 
+                 request_builder = request_builder.body(body_data);
+ 
++                let trace = std::env::var_os("AOLA_DIAGNOSTIC_ENTRY_LOAD").is_some_and(|value| value == "1").then(|| {
++                    use std::sync::atomic::{AtomicUsize, Ordering};
++                    static NEXT: AtomicUsize = AtomicUsize::new(1);
++                    let id = NEXT.fetch_add(1, Ordering::Relaxed);
++                    let kind = match processed_url.path().rsplit_once('.').map(|(_, extension)| extension) {
++                        Some("swf") => "movie",
++                        Some("xml" | "json" | "txt") => "config",
++                        Some("png" | "jpg" | "webp") => "image",
++                        _ => "other",
++                    };
++                    tracing::info!(target: "aola_transport", "resource start id={} kind={}", id, kind);
++                    id
++                });
+                 let response = spawn_tokio(request_builder.send()).await.map_err(|e| {
++                    if let Some(id) = trace {
++                        tracing::info!(target: "aola_transport", "resource error id={} timeout={} connect={}", id, e.is_timeout(), e.is_connect());
++                    }
++                    if let Some(path) = std::env::var_os("AOLA_LOGIN_STAGE_LOG")
++                        && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
++                        use std::io::Write;
++                        use std::error::Error as _;
++                        let mut source = e.source();
++                        let mut causes = Vec::new();
++                        while let Some(err) = source {
++                            let msg = err.to_string().to_ascii_lowercase();
++                            causes.push(if msg.contains("dns") || msg.contains("resolve") { "resolution".to_owned() }
++                                else if msg.contains("certificate") || msg.contains("tls") { "TLS".to_owned() }
++                                else if let Some(io) = err.downcast_ref::<std::io::Error>() { format!("io {:?} {:?}",io.kind(),io.raw_os_error()) }
++                                else if msg.contains("connect") { "connect".to_owned() } else { "transport".to_owned() });
++                            source = err.source();
++                        }
++                        let _ = writeln!(file,"resource host={} timeout={} connect={} causes={:?}",processed_url.host_str().unwrap_or("unknown"),e.is_timeout(),e.is_connect(),causes);
++                    }
+                     let inner = if e.is_connect() {
+                         Error::InvalidDomain(processed_url.to_string())
+                     } else {
+@@ -259,8 +328,17 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+                     .and_then(|content_type| content_type.to_str().ok())
+                     .and_then(get_encoding);
+                 let status = response.status().as_u16();
++                if let Some(id) = trace {
++                    tracing::info!(target: "aola_transport", "resource headers id={} status={}", id, status);
++                }
+                 let redirected = *response.url() != processed_url;
+                 if !response.status().is_success() {
++                    if let Some(path) = std::env::var_os("AOLA_LOGIN_STAGE_LOG")
++                        && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
++                        use std::io::Write;
++                        let _ = writeln!(file,"resource http status={} host={}",status,
++                            processed_url.host_str().unwrap_or("unknown"));
++                    }
+                     let error = Error::HttpNotOk(
+                         format!("Got {}", response.status()),
+                         status,
+@@ -270,9 +348,16 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+                     return Err(ErrorResponse { url, error });
+                 }
+ 
++                let trace_asset = if trace.is_some() && matches!(request.method(), NavigationMethod::Get) {
++                    asset_trace::AssetTrace::for_url(response.url())
++                } else {
++                    None
++                };
+                 let response: Box<dyn SuccessResponse> = Box::new(Response {
+                     url,
+                     response_body: ResponseBody::Network(Arc::new(Mutex::new(Some(response)))),
++                    trace_id: trace,
++                    trace_asset,
+                     text_encoding,
+                     status,
+                     redirected,
+@@ -324,8 +409,19 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+         let addr = format!("{host}:{port}");
+         let is_allowed = self.socket_allowed.contains(&addr);
+         let socket_mode = self.socket_mode;
++        tracing::info!("SWF socket request {} (mode {:?}, pre-allowed {})", addr, socket_mode, is_allowed);
+         let interface = self.interface.clone();
+ 
++        let is_aola = self.base_url.scheme() == "https"
++            && self.base_url.host_str() == Some("aola.100bt.com");
++        let policy_origin = if is_aola
++            && std::env::var_os("AOLA_DIAGNOSTIC_FLASH_POLICY").is_some_and(|value| value == "1") {
++            self.base_url.host_str().map(str::to_owned)
++        } else {
++            None
++        };
++        let connect_before_preamble = policy_origin.is_some()
++            && std::env::var_os("AOLA_DIAGNOSTIC_CONNECT_FIRST").is_some_and(|value| value == "1");
+         let future = Box::pin(async move {
+             match (is_allowed, socket_mode) {
+                 (false, SocketMode::Allow) | (true, _) => {} // the process is allowed to continue. just dont do anything.
+@@ -352,6 +448,13 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+                 }
+             }
+ 
++            if let Some(origin) = policy_origin
++                && !flash_policy::permits(&host, port, &origin).await
++            {
++                let _ = send_action(&sender, SocketAction::Connect(handle, ConnectionState::Failed)).await;
++                return;
++            }
++
+             let host2 = host.clone();
+ 
+             let timeout = async {
+@@ -359,19 +462,24 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+                 Result::<TcpStream, io::Error>::Err(io::Error::new(ErrorKind::TimedOut, ""))
+             };
+ 
+-            let mut stream = match TcpStream::connect((host, port)).or(timeout).await {
++            let (mut stream, prefetched) = match TcpStream::connect((host, port)).or(timeout).await {
+                 Err(e) if e.kind() == ErrorKind::TimedOut => {
+                     warn!("Connection to {}:{} timed out", host2, port);
+                     let action = SocketAction::Connect(handle, ConnectionState::TimedOut);
+                     let _ = send_action(&sender, action).await;
+                     return;
+                 }
+-                Ok(stream) => {
++                Ok(mut socket) => {
++                    let prefetched = if connect_before_preamble {
++                        None
++                    } else {
++                        Some(read_socket_preamble(&mut socket).await)
++                    };
+                     let action = SocketAction::Connect(handle, ConnectionState::Connected);
+                     if !send_action(&sender, action).await {
+                         return;
+                     }
+-                    stream
++                    (socket, prefetched)
+                 }
+                 Err(err) => {
+                     warn!("Failed to connect to {}:{}, error: {}", host2, port, err);
+@@ -387,34 +495,68 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+             let (mut read, mut write) = stream.split();
+ 
+             let read = async move {
++                let (pending, has_policy) = match prefetched {
++                    Some(preamble) => preamble,
++                    None => read_socket_preamble(&mut read).await,
++                };
++                let use_game_frames = is_aola && has_policy
++                    && std::env::var_os("AOLA_GAME_FRAMES").is_none_or(|value| value != "0");
++                let mut frames = use_game_frames.then(socket_preamble::GameFrames::default);
++                let mut pending = (!pending.is_empty()).then_some(pending);
++                let mut received = 0;
++                let mut chunks = 0;
++                let mut buffer = [0; 4096];
+                 loop {
+-                    let mut buffer = [0; 4096];
+-
+-                    match read.read(&mut buffer).await {
+-                        Err(e) if e.kind() == ErrorKind::TimedOut => {} // try again later.
+-                        Err(_) | Ok(0) => {
+-                            let _ = send_action(&sender, SocketAction::Close(handle)).await;
+-                            break;
++                    let initial = pending.take();
++                    let bytes = if let Some(ref data) = initial {
++                        data.as_slice()
++                    } else {
++                        match read.read(&mut buffer).await {
++                            Err(err) if err.kind() == ErrorKind::TimedOut => continue,
++                            Err(err) => {
++                                tracing::warn!(target: "aola_transport", "read failed bytes={} kind={:?} os={:?}", received, err.kind(), err.raw_os_error());
++                                break;
++                            }
++                            Ok(0) => {
++                                tracing::info!(target: "aola_transport", "peer EOF bytes={}", received);
++                                break;
++                            }
++                            Ok(length) => &buffer[..length],
+                         }
+-                        Ok(read) => {
+-                            let buffer = buffer.into_iter().take(read).collect::<Vec<_>>();
+-
+-                            let action = SocketAction::Data(handle, buffer);
+-                            if !send_action(&sender, action).await {
+-                                return;
++                    };
++                    received += bytes.len();
++                    chunks += 1;
++                    if chunks <= 12 {
++                        tracing::info!(target: "aola_transport", "rx seq={} bytes={}", chunks, bytes.len());
++                    }
++                    let messages = if let Some(ref mut decoder) = frames {
++                        match decoder.push(bytes) {
++                            Ok(messages) => messages,
++                            Err(err) => {
++                                tracing::warn!(target: "aola_transport", "incoming frame rejected kind={:?}", err.kind());
++                                break;
+                             }
+                         }
++                    } else {
++                        vec![bytes.to_vec()]
+                     };
++                    for message in messages {
++                        if !send_action(&sender, SocketAction::Data(handle, message)).await {
++                            return;
++                        }
++                    }
+                 }
++                let _ = send_action(&sender, SocketAction::Close(handle)).await;
+             };
+-
+             let write = async move {
+                 let mut pending_write = vec![];
++                let mut writes = 0usize;
+ 
+                 loop {
+                     let close_connection = loop {
+                         match receiver.try_recv() {
+                             Ok(val) => {
++                                tracing::info!(target: "aola_transport", "dequeue handle={:?} bytes={}", handle, val.len());
+                                 pending_write.extend(val);
+                             }
+                             Err(TryRecvError::Empty) => break false,
+@@ -430,21 +572,26 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
+                     if !pending_write.is_empty() {
+                         match write.write(&pending_write).await {
+                             Err(e) if e.kind() == ErrorKind::TimedOut => {} // try again later.
+-                            Err(_) => {
++                            Err(e) => {
++                                tracing::warn!(target: "aola_transport", "write failed kind={:?} os={:?}",e.kind(), e.raw_os_error());
+                                 let _ = send_action(&sender2, SocketAction::Close(handle)).await;
+                                 return;
+                             }
+                             Ok(written) => {
++                                writes += 1;
++                                if writes <= 12 { tracing::info!(target: "aola_transport", "write complete seq={} bytes={} handle={:?}", writes, written, handle); }
+                                 let _ = pending_write.drain(..written);
+                             }
+                         }
+                     } else if close_connection {
++                        tracing::info!(target: "aola_transport", "movie closed after {} writes", writes);
+                         return;
+                     } else {
+                         // Receiver is empty and there's no pending data,
+                         // we may block here and wait for new data.
+                         match receiver.recv().await {
+                             Ok(val) => {
++                                tracing::info!(target: "aola_transport", "dequeue handle={:?} bytes={}", handle, val.len());
+                                 pending_write.extend(val);
+                             }
+                             Err(_) => {
+diff --git a/frontend-utils/src/backends/navigator/fetch.rs b/frontend-utils/src/backends/navigator/fetch.rs
+index cbc7fec..df1ef1c 100644
+--- a/frontend-utils/src/backends/navigator/fetch.rs
++++ b/frontend-utils/src/backends/navigator/fetch.rs
+@@ -18,6 +18,8 @@ pub enum ResponseBody {
+ 
+ pub struct Response {
+     pub url: String,
++    pub trace_id: Option<usize>,
++    pub trace_asset: Option<super::asset_trace::AssetTrace>,
+     pub response_body: ResponseBody,
+     pub text_encoding: Option<&'static Encoding>,
+     pub status: u16,
+@@ -35,20 +37,30 @@ impl SuccessResponse for Response {
+ 
+     #[expect(clippy::await_holding_lock)]
+     fn body(self: Box<Self>) -> OwnedFuture<Vec<u8>, Error> {
++        let trace_id = self.trace_id;
++        let trace_asset = self.trace_asset;
+         match self.response_body {
+             ResponseBody::File(file) => {
+                 Box::pin(async move { file.map_err(|e| Error::FetchError(e.to_string())) })
+             }
+             ResponseBody::Network(response) => Box::pin(async move {
+-                Ok(response
++                let result = response
+                     .lock()
+                     .expect("working lock during fetch body read")
+                     .take()
+                     .expect("Body cannot already be consumed")
+                     .bytes()
+                     .await
+-                    .map_err(|e| Error::FetchError(e.to_string()))?
+-                    .to_vec())
++                    .map(|bytes| bytes.to_vec())
++                    .map_err(|e| Error::FetchError(e.to_string()));
++                if let Some(id) = trace_id {
++                    tracing::info!(target: "aola_transport", "resource body id={} ok={}", id, result.is_ok());
++                }
++                if let (Some(asset), Ok(bytes)) = (trace_asset, &result) {
++                    asset.push(bytes);
++                    asset.finish();
++                }
++                result
+             }),
+         }
+     }
+@@ -67,6 +79,8 @@ impl SuccessResponse for Response {
+ 
+     #[expect(clippy::await_holding_lock)]
+     fn next_chunk(&mut self) -> OwnedFuture<Option<Vec<u8>>, Error> {
++        let trace_id = self.trace_id;
++        let trace_asset = self.trace_asset.clone();
+         match &mut self.response_body {
+             ResponseBody::File(file) => {
+                 let res = file
+@@ -100,6 +114,17 @@ impl SuccessResponse for Response {
+                         .chunk()
+                         .await;
+ 
++                    if let Some(id) = trace_id
++                        && !matches!(&result, Ok(Some(_))) {
++                        tracing::info!(target: "aola_transport", "resource body id={} ok={}", id, result.is_ok());
++                    }
++                    if let Some(asset) = trace_asset {
++                        match &result {
++                            Ok(Some(bytes)) => asset.push(bytes),
++                            Ok(None) => asset.finish(),
++                            Err(_) => {}
++                        }
++                    }
+                     match result {
+                         Ok(Some(bytes)) => Ok(Some(bytes.to_vec())),
+                         Ok(None) => Ok(None),

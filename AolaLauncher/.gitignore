@@ -1,0 +1,5 @@
+/.tools/
+/target/
+/dist/
+/dist-release/
+/upstream/ruffle/target/
