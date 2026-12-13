@@ -1,4 +1,4 @@
-﻿param([Alias('Profile')][ValidateSet('dev','release')][string]$BuildProfile = 'dev', [string]$OutputDirectory, [switch]$NativeMemoryProbe)
+param([Alias('Profile')][ValidateSet('dev','release')][string]$BuildProfile = 'dev', [string]$OutputDirectory, [switch]$NativeMemoryProbe)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $localCargo = Join-Path $PSScriptRoot '.tools/cargo'
@@ -72,4 +72,6 @@ $files = foreach ($source in @("target/$folder/aola-launcher.exe","$ruffle/targe
 }
 & "$PSScriptRoot/login/build.ps1" -OutputDirectory $dist.FullName
 $files += @{ name = 'aola-login.exe'; sha256 = (Get-FileHash (Join-Path $dist.FullName 'aola-login.exe')).Hash; artifactDirectory = $package }
+& "$PSScriptRoot/workshop/build.ps1" -OutputDirectory $dist.FullName
+$files += @{ name = 'xingqi-workshop.exe'; sha256 = (Get-FileHash (Join-Path $dist.FullName 'xingqi-workshop.exe')).Hash; artifactDirectory = $package }
 @{ profile = $BuildProfile; ruffle = $revision; files = $files } | ConvertTo-Json -Depth 4 | Set-Content "$dist/build-info.json" -Encoding utf8

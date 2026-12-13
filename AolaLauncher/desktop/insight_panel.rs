@@ -294,9 +294,11 @@ pub fn clear() {
     crate::aola_plugins::dispatch_battle_reset();
     STATE.with_borrow_mut(|s| s.1 = Value::Null);
     redraw();
-    let options = battle_visuals_path()
+    let loaded_json = battle_visuals_path()
         .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let options = loaded_json
+        .as_ref()
         .map(|settings| ruffle_core::battle_visuals::Options {
             opening: settings["opening"].as_bool().unwrap_or_default(),
             appear_movie: settings["appearMovie"].as_bool().unwrap_or_default(),
@@ -318,6 +320,49 @@ pub fn clear() {
         })
         .unwrap_or_default();
     ruffle_core::battle_visuals::set_options(options);
+    if let Some(arr) = loaded_json
+        .as_ref()
+        .and_then(|s| s["customBlocked"].as_array())
+    {
+        let classes: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        ruffle_core::battle_visuals::set_custom_blocked(classes);
+    }
+}
+
+fn save_battle_visuals(options: ruffle_core::battle_visuals::Options) {
+    let custom = ruffle_core::battle_visuals::list_custom_blocked();
+    let result = (|| -> std::io::Result<()> {
+        let path = battle_visuals_path()
+            .ok_or_else(|| std::io::Error::other("缺少本地数据目录"))?;
+        std::fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
+        let settings = serde_json::json!({
+            "opening": options.opening,
+            "appearMovie": options.appear_movie,
+            "shenlingMovie": options.shenling_movie,
+            "switchEffect": options.switch_effect,
+            "bgSwitch": options.bg_switch,
+            "escape": options.escape,
+            "passiveFollowup": options.passive_followup,
+            "contractAttack": options.contract_attack,
+            "skipSkillMovie": options.skip_skill_movie,
+            "weaponEffect": options.weapon_effect,
+            "itemMovie": options.item_movie,
+            "effects": options.effects,
+            "damage": options.damage,
+            "dieMovie": options.die_movie,
+            "skillName": options.skill_name,
+            "transformEffect": options.transform_effect,
+            "standingPose": options.standing_pose,
+            "customBlocked": custom,
+        });
+        std::fs::write(path, settings.to_string())
+    })();
+    if let Err(error) = result {
+        tracing::warn!(target: "aola_battle", "could not save visual settings: {error}");
+    }
 }
 
 fn battle_visuals_path() -> Option<std::path::PathBuf> {
@@ -396,35 +441,119 @@ fn battle_visuals_controls(ui: &mut egui::Ui) {
     });
     if options != previous {
         ruffle_core::battle_visuals::set_options(options);
-        let result = (|| -> std::io::Result<()> {
-            let path = battle_visuals_path()
-                .ok_or_else(|| std::io::Error::other("缺少本地数据目录"))?;
-            std::fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
-            let settings = serde_json::json!({
-                "opening": options.opening,
-                "appearMovie": options.appear_movie,
-                "shenlingMovie": options.shenling_movie,
-                "switchEffect": options.switch_effect,
-                "bgSwitch": options.bg_switch,
-                "escape": options.escape,
-                "passiveFollowup": options.passive_followup,
-                "contractAttack": options.contract_attack,
-                "skipSkillMovie": options.skip_skill_movie,
-                "weaponEffect": options.weapon_effect,
-                "itemMovie": options.item_movie,
-                "effects": options.effects,
-                "damage": options.damage,
-                "dieMovie": options.die_movie,
-                "skillName": options.skill_name,
-                "transformEffect": options.transform_effect,
-                "standingPose": options.standing_pose,
-            });
-            std::fs::write(path, settings.to_string())
-        })();
-        if let Err(error) = result {
-            tracing::warn!(target: "aola_battle", "could not save visual settings: {error}");
-        }
+        save_battle_visuals(options);
     }
+
+    ui.add_space(10.0);
+    glass_card(ui).show(ui, |ui| {
+        let (mut bg_enabled, bg_path, bg_status) = ruffle_core::aola_battle_bg::current_config();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("自定义战斗背景");
+            ui.weak("（支持 PNG / JPG 静态图与 GIF 动态壁纸）");
+        });
+        ui.add_space(4.0);
+        if ui.checkbox(&mut bg_enabled, "启用自定义战斗背景").changed() {
+            ruffle_core::aola_battle_bg::set_enabled(bg_enabled);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("选择图片 / GIF 动态壁纸...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("图片或 GIF 动态壁纸", &["png", "jpg", "jpeg", "gif"])
+                    .pick_file()
+                {
+                    ruffle_core::aola_battle_bg::set_background_path(
+                        path.display().to_string(),
+                    );
+                }
+            }
+            if !bg_path.is_empty() && ui.button("清除背景").clicked() {
+                ruffle_core::aola_battle_bg::clear_background();
+            }
+        });
+        if !bg_path.is_empty() {
+            let fname = std::path::Path::new(&bg_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or(bg_path);
+            ui.weak(format!("当前文件：{fname}  ·  {bg_status}"));
+        }
+    });
+
+    ui.add_space(10.0);
+    glass_card(ui).show(ui, |ui| {
+        let recording = ruffle_core::battle_visuals::is_recording_unblocked();
+        let records = ruffle_core::battle_visuals::list_unblocked_records();
+        let custom_list = ruffle_core::battle_visuals::list_custom_blocked();
+        ui.collapsing(
+            format!("开发者排查：漏网战斗效果记录（已捕获 {} · 自定义屏蔽 {}）", records.len(), custom_list.len()),
+            |ui| {
+                ui.weak("仅用于排查漏网动画；请勿随意屏蔽倒计时、血条、图标等 UI 组件。");
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let rec_label = if recording {
+                        "● 停止记录"
+                    } else {
+                        "○ 开始记录未屏蔽效果"
+                    };
+                    if ui.selectable_label(recording, rec_label).clicked() {
+                        ruffle_core::battle_visuals::set_recording_unblocked(!recording);
+                    }
+                    if ui.button("清空记录").clicked() {
+                        ruffle_core::battle_visuals::clear_unblocked_records();
+                    }
+                    if !records.is_empty() && ui.button("复制清单").clicked() {
+                        let text = records
+                            .iter()
+                            .map(|r| format!("{} ({}帧, {}次, parent={})", r.class, r.frames, r.hits, r.parent))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.ctx().copy_text(text);
+                    }
+                });
+                if !records.is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("unblocked-battle-effects")
+                        .max_height(170.0)
+                        .show(ui, |ui| {
+                            for rec in &records {
+                                let blocked = ruffle_core::battle_visuals::is_custom_blocked(&rec.class, &rec.local);
+                                ui.horizontal(|ui| {
+                                    ui.monospace(&rec.class);
+                                    ui.weak(format!("{}帧 · {}次", rec.frames, rec.hits));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if blocked {
+                                            ui.weak("已屏蔽");
+                                        } else if ui.small_button("+ 屏蔽").clicked() {
+                                            ruffle_core::battle_visuals::add_custom_blocked(&rec.class);
+                                            save_battle_visuals(options);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                }
+                if !custom_list.is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.weak("自定义屏蔽名单（即时生效并自动保存）：");
+                    ui.horizontal_wrapped(|ui| {
+                        for cls in &custom_list {
+                            let short = cls.rsplit('.').next().unwrap_or(cls);
+                            if ui
+                                .small_button(format!("{short} ×"))
+                                .on_hover_text(cls)
+                                .clicked()
+                            {
+                                ruffle_core::battle_visuals::remove_custom_blocked(cls);
+                                save_battle_visuals(options);
+                            }
+                        }
+                    });
+                }
+            },
+        );
+    });
 }
 
 pub fn toggle() {
@@ -685,7 +814,9 @@ pub fn control_panel(
         let page = NAV.with_borrow(Clone::clone);
         match page {
             NavPage::BattleData => show_battle_data(ui, events),
-            NavPage::Developer => crate::developer_panel::show(ui),
+            NavPage::Developer => {
+                crate::developer_panel::show(ui);
+            }
             NavPage::Graphics => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     show_graphics_page(ui, events, preferences, active_backend);

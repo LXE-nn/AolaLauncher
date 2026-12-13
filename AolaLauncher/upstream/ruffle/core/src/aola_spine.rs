@@ -356,6 +356,8 @@ pub struct SpineAsset {
     default_anim: String,
     setup_bounds: (f32, f32, f32, f32),
     pages: Vec<AtlasPage>,
+    portrait_factor: f32,
+    battle_factor: f32,
     start_instant: Instant,
 }
 
@@ -1616,6 +1618,8 @@ impl SpineAsset {
             default_anim,
             setup_bounds: (-200.0, -200.0, 200.0, 200.0),
             pages,
+            portrait_factor: root["skeleton"]["portraitScale"].as_f64().unwrap_or(1.0).clamp(0.5, 1.6) as f32,
+            battle_factor: root["skeleton"]["battleScale"].as_f64().unwrap_or(1.0).clamp(0.5, 1.6) as f32,
             start_instant: Instant::now(),
         };
         let anim_names: Vec<String> = asset.animations.keys().cloned().collect();
@@ -2282,8 +2286,22 @@ impl SpineAsset {
             (-200.0, -200.0, 200.0, 200.0)
         }
     }
+}
 
-    /// Byte-budget + idle-expiry LRU GPU atlas page cache (320 MB active budget, 25s idle
+struct SpineGpuEntry {
+    last_used: Instant,
+    bytes: u64,
+    handle: BitmapHandle,
+}
+
+thread_local! {
+    static SPINE_GPU_LAST_SWEEP: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static SPINE_GPU_BITMAPS: std::cell::RefCell<HashMap<(String, usize), SpineGpuEntry>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+impl SpineAsset {
+    /// Byte-budget + idle-expiry LRU GPU atlas page cache (192 MB active budget, 15s idle
     /// expiry) with zero-stall background PNG re-decode on eviction.
     fn ensure_gpu_bitmap(
         self: &Arc<Self>,
@@ -2291,20 +2309,10 @@ impl SpineAsset {
         page: usize,
         renderer: &mut dyn RenderBackend,
     ) -> Option<BitmapHandle> {
-        const MAX_GPU_BYTES: u64 = 320 * 1024 * 1024;
-        const IDLE_EXPIRY: Duration = Duration::from_secs(25);
-        struct GpuEntry {
-            last_used: Instant,
-            bytes: u64,
-            handle: BitmapHandle,
-        }
-        thread_local! {
-            static LAST_SWEEP: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-            static GPU_BITMAPS: std::cell::RefCell<HashMap<(String, usize), GpuEntry>> =
-                std::cell::RefCell::new(HashMap::new());
-        }
+        const MAX_GPU_BYTES: u64 = 256 * 1024 * 1024;
+        const IDLE_EXPIRY: Duration = Duration::from_secs(30);
         let now = Instant::now();
-        let should_sweep = LAST_SWEEP.with(|cell| {
+        let should_sweep = SPINE_GPU_LAST_SWEEP.with(|cell| {
             if cell.get().is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5)) {
                 cell.set(Some(now));
                 true
@@ -2313,13 +2321,13 @@ impl SpineAsset {
             }
         });
         if should_sweep {
-            GPU_BITMAPS.with_borrow_mut(|map| {
+            SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
                 map.retain(|_, e| now.duration_since(e.last_used) < IDLE_EXPIRY);
             });
         }
 
         let cache_key = (key.to_string(), page);
-        if let Some(h) = GPU_BITMAPS.with_borrow_mut(|map| {
+        if let Some(h) = SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
             if let Some(entry) = map.get_mut(&cache_key) {
                 entry.last_used = now;
                 Some(entry.handle.clone())
@@ -2357,7 +2365,7 @@ impl SpineAsset {
         let bytes = u64::from(atlas_page.width) * u64::from(atlas_page.height) * 4;
         let bmp = Bitmap::new(atlas_page.width, atlas_page.height, BitmapFormat::Rgba, rgba);
         let handle = renderer.register_bitmap(bmp).ok()?;
-        GPU_BITMAPS.with_borrow_mut(|map| {
+        SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
             let mut total: u64 = map.values().map(|e| e.bytes).sum();
             while total.saturating_add(bytes) > MAX_GPU_BYTES && !map.is_empty() {
                 // Never evict a page used in the last 2 seconds so a multi-page pet
@@ -2376,7 +2384,7 @@ impl SpineAsset {
             }
             map.insert(
                 cache_key,
-                GpuEntry {
+                SpineGpuEntry {
                     last_used: now,
                     bytes,
                     handle: handle.clone(),
@@ -2384,6 +2392,37 @@ impl SpineAsset {
             );
         });
         Some(handle)
+    }
+
+    pub fn contains_animation(&self, name: &str) -> bool {
+        self.animations.contains_key(name)
+    }
+
+    // Return the same ground-anchored rectangle used for local battle art.
+    // Leave extra space around idle for scarf, breathing and the selection glow.
+    pub(crate) fn battle_filter_rect(&self, key: &str, action: &str, instance: usize,
+        raw: Rectangle<Twips>, parent: Matrix, stage: Matrix) -> Option<Rectangle<Twips>> {
+        if let Some((k,a))=crate::aola_local_appearance::rear_asset(key,action){return a.battle_filter_rect(&k,action,instance,raw,parent,stage)}
+        let (side, _) = action.split_once('_')?;
+        let idle = format!("{side}_0");
+        let name = crate::aola_local_appearance::action(key, &idle)?;
+        let &(x0,y0,x1,y1) = self.anim_bounds.get(&name)?;
+        let (x,y,w,h) = self.locked_target.lock().ok()?.get(&(instance,idle)).copied()
+            .unwrap_or((raw.x_min.to_pixels() as f32,raw.y_min.to_pixels() as f32,
+                raw.width().to_pixels() as f32,raw.height().to_pixels() as f32));
+        let local = parent.c.hypot(parent.d);
+        if local < 0.0001 || y1 <= y0 || w <= 0.0 || h <= 0.0 { return None; }
+        let (factor,dx,dy)=crate::aola_local_appearance::layout(key,action,self.battle_factor);
+        let unit=stage.c.hypot(stage.d)/local;
+        let height=185.0*factor*unit;
+        let s = height / (y1-y0).max(1.0);
+        let ax = if x0 <= 0.0 && x1 >= 0.0 { 0.0 } else { (x0+x1)*0.5 };
+        let cx = x + w*0.5 - ax*s + dx*unit;
+        let floor = y+h+dy*unit;
+        let pad = height*0.14;
+        let px = |v: f32| Twips::from_pixels(f64::from(v));
+        Some(parent * Rectangle { x_min:px(cx+x0*s-pad), x_max:px(cx+x1*s+pad),
+            y_min:px(floor-height-pad), y_max:px(floor+pad) })
     }
 
     pub fn render(
@@ -2394,14 +2433,24 @@ impl SpineAsset {
         frame_idx: Option<u32>,
         target_bounds: Rectangle<Twips>,
         align_bottom: bool,
+        stage_matrix: Matrix,
         base_transform: Transform,
         renderer: &mut dyn RenderBackend,
         commands: &mut impl CommandHandler,
     ) -> bool {
-        let anim = self
-            .animations
-            .get(anim_name)
-            .or_else(|| self.animations.get(&self.default_anim));
+        let custom_action = key.starts_with("custom:") && align_bottom;
+        if custom_action && let Some((k,a))=crate::aola_local_appearance::rear_asset(key,anim_name){
+            return a.render(&k,instance_id,anim_name,frame_idx,target_bounds,align_bottom,stage_matrix,base_transform,renderer,commands);
+        }
+        if custom_action{crate::aola_local_appearance::observe_cutin(key,anim_name);}
+        let local_clip = crate::aola_local_appearance::action(key, anim_name);
+        let clip_name = local_clip.as_deref().unwrap_or(anim_name);
+        let anim = self.animations.get(clip_name).or_else(|| {
+            if custom_action { None } else { self.animations.get(&self.default_anim) }
+        });
+        if custom_action && anim.is_none() {
+            return false;
+        }
         let now = Instant::now();
         let time = if let Some(a) = anim {
             let dur = a.duration.max(0.001);
@@ -2426,10 +2475,15 @@ impl SpineAsset {
                     entry.2 = frame_idx;
                     entry.3 = now;
                 }
-                if anim_name.ends_with("_0") {
+                let is_modded = custom_action || key.matches(':').count() >= 2;
+                if anim_name.ends_with("_0") || (custom_action && anim_name.ends_with("_1")) {
                     // Battle standing idle (`*_0`) is a continuous loop: drive from a
-                    // monotonic clock so dual-pet clones and summoned units ALWAYS breathe
-                    // smoothly even if `skip_skill_movie` leaves Flash paused on frame 1.
+                    // monotonic clock so dual-pet clones, summoned units, and modded pets
+                    // ALWAYS breathe smoothly without jumping back to frame 0.
+                    now.duration_since(entry.1).as_secs_f32() % dur
+                } else if is_modded {
+                    // Modded battle pets must NOT sync to the source pet's mismatched Flash
+                    // frame count, and must loop smoothly (never freeze on the last frame).
                     now.duration_since(entry.1).as_secs_f32() % dur
                 } else if let Some(f) = frame_idx {
                     // Sync battle attack/hurt smoothly with Flash's 25fps frame index
@@ -2474,8 +2528,8 @@ impl SpineAsset {
         };
         let (sx0, sy0, sx1, sy1) = self
             .anim_bounds
-            .get(&bounds_anim_key)
-            .or_else(|| self.anim_bounds.get(anim_name))
+            .get(crate::aola_local_appearance::action(key, &bounds_anim_key).as_deref().unwrap_or(&bounds_anim_key))
+            .or_else(|| self.anim_bounds.get(clip_name))
             .copied()
             .unwrap_or(self.setup_bounds);
         let sw = (sx1 - sx0).max(1.0);
@@ -2535,6 +2589,29 @@ impl SpineAsset {
             (0.65, -(sx0 + sw * 0.5) * 0.65, -(sy0 + sh * 0.5) * 0.65)
         };
 
+        // Local full figures have a fixed height in stage units. Keep the source
+        // registration point, including its movement, but not its species scale.
+        let (fit_scale, ox, oy) = if key.starts_with("custom:")
+            && (custom_action || key.contains(":petmovie:"))
+            && tw > 8.0 && th > 8.0 {
+            let m = base_transform.matrix;
+            let stage = stage_matrix.c.hypot(stage_matrix.d);
+            let local = m.c.hypot(m.d);
+            let (factor,dx,dy)=crate::aola_local_appearance::layout(key,anim_name,if custom_action{self.battle_factor}else{self.portrait_factor});
+            let height = if custom_action {185.0*factor}else{276.0*factor};
+            let unit=if local>0.0001{stage/local}else{0.};
+            let (tx0,ty0)=(tx0+dx*unit,ty0+dy*unit);
+            let s = if local > 0.0001 && stage > 0.0 {
+                height * stage / (local * sh)
+            } else { fit_scale };
+            let ax = if custom_action && sx0 <= 0.0 && sx1 >= 0.0 { 0.0 } else { sx0 + sw * 0.5 };
+            (s, tx0 + tw * 0.5 - ax * s, if custom_action { ty0 + th - sy1 * s }
+                else { ty0 + th * 0.5 - (sy0 + sh * 0.5) * s })
+        } else { (fit_scale, ox, oy) };
+        let (fit_scale, ox, oy) = if key.starts_with("custom:") && key.contains(":bagposter:") {
+            let s = (raw_tw / sw).max(raw_th / sh);
+            (s, (raw_tw-sw*s)*0.5-sx0*s, (raw_th-sh*s)*0.5-sy0*s)
+        } else { (fit_scale, ox, oy) };
         let fit_matrix = Matrix {
             a: fit_scale,
             b: 0.0,
@@ -3150,9 +3227,53 @@ fn sample_deform(keys: &[DeformKey], time: f32) -> Vec<f32> {
 
 // === Global LRU Spine Registry ===
 
-const MAX_REGISTRY_ENTRIES: usize = 128;
+const MAX_REGISTRY_ENTRIES: usize = 64;
 static REGISTRY_TICK: AtomicU64 = AtomicU64::new(0);
 static REGISTRY: OnceLock<Mutex<HashMap<String, (u64, Arc<SpineAsset>)>>> = OnceLock::new();
+
+/// Evicts idle Spine GPU atlas textures, unconsumed decoded RGBA buffers, and
+/// (when `aggressive`) trims the Spine asset registry to the 32 most recently used entries.
+pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
+    let now = Instant::now();
+    let gpu_expiry = if aggressive {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(30)
+    };
+    let evicted_gpu = SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
+        let before = map.len();
+        map.retain(|_, e| now.duration_since(e.last_used) < gpu_expiry);
+        before.saturating_sub(map.len())
+    });
+
+    let mut evicted_assets = 0usize;
+    if let Ok(mut map) = registry().lock() {
+        let cur_tick = REGISTRY_TICK.load(Ordering::Relaxed);
+        // Drop any unconsumed decoded RGBA buffers on assets not used very recently.
+        for (lu, asset) in map.values() {
+            if aggressive || cur_tick.saturating_sub(*lu) > 24 {
+                for p in &asset.pages {
+                    if let Ok(mut guard) = p.ready_rgba.try_lock() {
+                        *guard = None;
+                    }
+                }
+            }
+        }
+        let target_cap = if aggressive { 32 } else { MAX_REGISTRY_ENTRIES };
+        while map.len() > target_cap {
+            let Some(oldest_k) = map
+                .iter()
+                .min_by_key(|(_, (lu, _))| *lu)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_k);
+            evicted_assets += 1;
+        }
+    }
+    (evicted_gpu, evicted_assets)
+}
 
 fn registry() -> &'static Mutex<HashMap<String, (u64, Arc<SpineAsset>)>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -3188,12 +3309,88 @@ fn effective_registry_key(key: &str) -> String {
 }
 
 pub fn get_spine(key: &str) -> Option<(String, Arc<SpineAsset>)> {
+    if let Some(appearance) = crate::aola_local_appearance::visual(key) {
+        return Some(appearance);
+    }
     let effective_key = effective_registry_key(key);
     let tick = REGISTRY_TICK.fetch_add(1, Ordering::Relaxed);
     let mut map = registry().lock().ok()?;
     let entry = map.get_mut(&effective_key)?;
     entry.0 = tick;
     Some((effective_key, entry.1.clone()))
+}
+
+pub(crate) fn draw_bag_poster<'gc>(
+    panel: crate::display_object::DisplayObject<'gc>, id: u32,
+    context: &mut crate::context::RenderContext<'_, 'gc>,
+) -> bool {
+    use crate::display_object::TDisplayObject;
+    if context.commands.drawing_mask() { return false; }
+    let Some((key, image)) = crate::aola_local_appearance::visual(&format!("bagposter:{id}")) else { return false; };
+    let Some(inv) = panel.global_to_local_matrix() else { return false; };
+    let (w,h) = context.stage.stage_size();
+    if w == 0 || h == 0 { return false; }
+    let mut transform = context.transform_stack.transform();
+    transform.matrix *= inv;
+    let bounds = Rectangle {
+        x_min: Twips::ZERO, y_min: Twips::ZERO,
+        x_max: Twips::from_pixels(w as f64), y_max: Twips::from_pixels(h as f64),
+    };
+    image.render(&key, panel.as_ptr() as usize, "0", None, bounds, false,
+        context.stage.view_matrix(), transform, context.renderer, &mut context.commands)
+}
+
+pub(crate) fn is_local_art_child<'gc>(
+    child: crate::display_object::DisplayObject<'gc>,
+    slot: crate::aola_local_appearance::VisualSlot,
+) -> bool {
+    use crate::aola_local_appearance::VisualSlot;
+    // The backpack portrait container also owns a separate equipment layer.
+    slot != VisualSlot::BackpackPortrait || !child.as_movie_clip().and_then(|clip| clip.avm2_class())
+        .is_some_and(|class| class.inner_class_definition().name().local_name()
+            == ruffle_wstr::WStr::from_units(b"PetDressPanel"))
+}
+
+/// Draws into the stock child's bounds. The native load still drives
+/// sizing, masks, input and completion callbacks.
+pub(crate) fn render_local_bag_child<'gc>(
+    child: crate::display_object::DisplayObject<'gc>,
+    id: u32,
+    slot: crate::aola_local_appearance::VisualSlot,
+    context: &mut crate::context::RenderContext<'_, 'gc>,
+) -> bool {
+    use crate::aola_local_appearance::VisualSlot;
+    use crate::display_object::{BoundsMode, TDisplayObject};
+    if context.commands.drawing_mask() || !crate::aola_h5_pet::is_mod_enabled() {
+        return false;
+    }
+    let bounds = if let VisualSlot::ListIcon(radius) = slot {
+        let r = Twips::new(i32::from(radius));
+        Rectangle { x_min: -r, y_min: -r, x_max: r, y_max: r }
+    } else {
+        child.local_bounds(BoundsMode::Engine)
+    };
+    if !bounds.is_valid() || bounds.width().get() <= 0 || bounds.height().get() <= 0 {
+        return false;
+    }
+    let family = match slot {
+        VisualSlot::BackpackPanel => return false,
+        VisualSlot::BackpackPortrait => "petmovie",
+        VisualSlot::BackpackIcon | VisualSlot::ListIcon(_) => "bagroundicon",
+        VisualSlot::BattleIcon => "roundicon",
+    };
+    let selected = crate::aola_local_appearance::visual(&format!("{family}:{id}")).or_else(|| {
+        if !matches!(slot, VisualSlot::BackpackIcon | VisualSlot::ListIcon(_)) { return None; }
+        let key = format!("roundicon:{id}");
+        (effective_registry_key(&key) != key).then(|| get_spine(&key)).flatten()
+    });
+    let Some((resource, visual)) = selected else {
+        return false;
+    };
+    visual.render(
+        &resource, child.as_ptr() as usize, "0", None, bounds, false,
+        context.stage.view_matrix(), context.transform_stack.transform(), context.renderer, &mut context.commands,
+    )
 }
 
 /// The Flash peticon library exports large, compact and round vector sprites.
@@ -3228,7 +3425,7 @@ pub(crate) fn render_mod_peticon<'gc>(
     };
     let key = format!("{family}:{source}");
     let effective = effective_registry_key(&key);
-    if effective == key {
+    if effective == key && crate::aola_local_appearance::visual(&key).is_none() {
         return false;
     }
     let Some((resource, visual)) = get_spine(&key) else { return false; };
@@ -3239,7 +3436,7 @@ pub(crate) fn render_mod_peticon<'gc>(
         None,
         clip.bounds(BoundsMode::Engine),
         false,
-        context.transform_stack.transform(),
+        context.stage.view_matrix(), context.transform_stack.transform(),
         context.renderer,
         &mut context.commands,
     )

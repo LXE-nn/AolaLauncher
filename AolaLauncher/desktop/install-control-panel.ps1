@@ -1,4 +1,13 @@
-﻿$events = '    AolaWindowScale(u16),'
+﻿Add-Integration 'core/src/lib.rs' 'pub mod aola_spine;' @'
+pub mod aola_spine;
+pub mod aola_local_appearance;
+'@
+Copy-Item -LiteralPath "$PSScriptRoot/aola_local_appearance.rs" -Destination "$upstream/core/src/aola_local_appearance.rs" -Force
+Add-Integration 'desktop/src/main.rs' '    subscriber.init();' @'
+    subscriber.init();
+    let _ = std::thread::Builder::new().name("aola-custom-appearance".into()).spawn(ruffle_core::aola_local_appearance::restore);
+'@
+$events = '    AolaWindowScale(u16),'
 Add-Integration 'desktop/src/main.rs' 'mod aola_window;' "mod aola_window;`nmod aola_mod_ui;`nmod aola_plugins;`nmod developer_panel;`nmod packet_lab;"
 Copy-Item -LiteralPath "$PSScriptRoot/aola_catalog.rs","$PSScriptRoot/aola_mod_ui.rs","$PSScriptRoot/aola_plugins.rs","$PSScriptRoot/developer_panel.rs","$PSScriptRoot/packet_lab.rs" -Destination "$upstream/desktop/src" -Force
 Copy-Item -LiteralPath "$PSScriptRoot/aola_packet_tap.rs" -Destination "$upstream/core/src/aola_packet_tap.rs" -Force

@@ -1,4 +1,4 @@
-//! 把 fetch 到的网络资源落盘，格式：
+//! 把 fetch 到的网络资源落盘，格式与 MyPro 的 http-cache 完全一致：
 //!   `[u32 url_len little-endian][url utf8][原始响应体]`
 //!
 //! 这样可以直接用 `tools/dump_swf.py httpcache` 解包，看到每一个 SWF / XML 的真实内容。
@@ -78,7 +78,7 @@ impl ResourceDump {
                 .unwrap_or_else(|| PathBuf::from("resource-cache"));
             let _ = std::fs::create_dir_all(&dir);
 
-            // 文件名：前 16 位 sha256 + 路径最后一段。
+            // 文件名与 MyPro 一致：前 16 位 sha256 + 路径最后一段。
             let name = self
                 .url
                 .rsplit('/')

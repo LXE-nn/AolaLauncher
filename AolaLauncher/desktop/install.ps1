@@ -307,3 +307,11 @@ Add-Integration 'desktop/src/player.rs' '                spoof_url: opt.player.s
 . "$PSScriptRoot/install-memory-candidate.ps1"
 . "$PSScriptRoot/install-native-memory-probe.ps1"
 . "$PSScriptRoot/install-display-cache.ps1"
+ 
+Copy-Item -LiteralPath "$PSScriptRoot/aola_spine_compat.rs","$PSScriptRoot/aola_local_appearance.rs" -Destination "$upstream/core/src"
+
+Add-Integration 'desktop/src/gui/controller.rs' '        self.render_window(player, None);' @'
+        #[cfg(windows)]
+        if player.is_some(){crate::aola_mod_ui::play_cutin(&self.window);}
+        self.render_window(player, None);
+'@

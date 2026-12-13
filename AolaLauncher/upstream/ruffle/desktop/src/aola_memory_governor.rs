@@ -2,12 +2,15 @@ use crate::player::PlayerController;
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(45);
+const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const GENTLE_INTERVAL: Duration = Duration::from_secs(90);
-const WS_TRIM_COOLDOWN: Duration = Duration::from_secs(60);
-const TIER1_PM_MB: u64 = 3200;
-const TIER2_PM_MB: u64 = 4800;
-const WS_TRIM_THRESHOLD_MB: u64 = 1400;
+const WS_TRIM_COOLDOWN: Duration = Duration::from_secs(45);
+// Only trigger emergency full GC / verified-method eviction near real OOM risk.
+// Normal Aola Star private memory is 2.6-3.6 GB (same as MyPro); aggressive eviction
+// at 2.4 GB caused 150-300ms frame freezes every 20s!
+const TIER1_PM_MB: u64 = 3600;
+const TIER2_PM_MB: u64 = 5200;
+const WS_TRIM_THRESHOLD_MB: u64 = 960;
 
 #[cfg(all(windows, not(feature = "tracy")))]
 unsafe extern "C" {
@@ -104,6 +107,25 @@ pub fn tick(player_controller: &PlayerController) {
     let pm_before_mb = mem_before.map_or(0, |(_, pm)| pm / (1024 * 1024));
     let ws_before_mb = mem_before.map_or(0, |(ws, _)| ws / (1024 * 1024));
 
+    // Decoupled from main-thread GC/reclaim: trim cold working set asynchronously on a
+    // background thread whenever WS >= 960 MB (cooldown 45s), keeping Task Manager memory
+    // smooth and low like MyPro with ZERO main-thread frame stalls.
+    let mut trimmed_ws = false;
+    #[cfg(windows)]
+    {
+        let trim_due = LAST_WS_TRIM.with(|cell| {
+            cell.get()
+                .is_none_or(|prev| now.duration_since(prev) >= WS_TRIM_COOLDOWN)
+        });
+        if ws_before_mb >= WS_TRIM_THRESHOLD_MB && trim_due {
+            LAST_WS_TRIM.with(|cell| cell.set(Some(now)));
+            trimmed_ws = true;
+            let _ = std::thread::Builder::new()
+                .name("aola-ws-trim".to_string())
+                .spawn(win_mem::trim_cold_working_set);
+        }
+    }
+
     let aggressive = pm_before_mb >= TIER2_PM_MB;
     let gentle_due = LAST_RECLAIM.with(|cell| {
         cell.get()
@@ -134,24 +156,6 @@ pub fn tick(player_controller: &PlayerController) {
 
     purge_allocator();
     LAST_RECLAIM.with(|cell| cell.set(Some(now)));
-
-    // Decoupled from main-thread full GC: trim cold working set asynchronously on a
-    // background thread when WS >= 1400 MB (cooldown 60s).
-    let mut trimmed_ws = false;
-    #[cfg(windows)]
-    {
-        let trim_due = LAST_WS_TRIM.with(|cell| {
-            cell.get()
-                .is_none_or(|prev| now.duration_since(prev) >= WS_TRIM_COOLDOWN)
-        });
-        if ws_before_mb >= WS_TRIM_THRESHOLD_MB && trim_due {
-            LAST_WS_TRIM.with(|cell| cell.set(Some(now)));
-            trimmed_ws = true;
-            let _ = std::thread::Builder::new()
-                .name("aola-ws-trim".to_string())
-                .spawn(win_mem::trim_cold_working_set);
-        }
-    }
 
     #[cfg(windows)]
     let mem_after = win_mem::process_memory_bytes();

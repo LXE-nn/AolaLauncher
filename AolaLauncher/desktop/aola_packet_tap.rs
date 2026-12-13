@@ -192,7 +192,7 @@ pub fn record_rx(handle_id: u32, data: &[u8]) {
 }
 
 /// Records a decoded AVM2 SocketClient message (`sendXtMessage` / `onExtensionResponse`)
-/// in clean JSON (`{"cmd":...,"id":...,"param":...}`) with automatic
+/// in clean MyPro-compatible JSON (`{"cmd":...,"id":...,"param":...}`) with automatic
 /// credential redaction.
 pub fn record_avm2_packet(
     direction: Direction,
@@ -308,6 +308,432 @@ pub fn clear_online_sends() {
 
 pub fn pending_online_send_count() -> usize {
     online_queue().lock().map_or(0, |q| q.len())
+}
+
+// ============================================================================
+// World Map Teleport Queue & Scene Catalog (`SceneManager.loadScene(key)`)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneEntry {
+    pub key: String,
+    pub label: String,
+    pub hidden: bool,
+}
+
+static SCENE_MANAGER_READY: AtomicBool = AtomicBool::new(false);
+static PENDING_SCENE_TELEPORT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static KNOWN_SCENES: OnceLock<Mutex<std::collections::BTreeMap<String, SceneEntry>>> =
+    OnceLock::new();
+
+fn scene_teleport_slot() -> &'static Mutex<Option<String>> {
+    PENDING_SCENE_TELEPORT.get_or_init(|| Mutex::new(None))
+}
+
+fn official_scenes_cache_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|root| std::path::PathBuf::from(root).join("AolaLauncherDev").join("official-scenes.tsv"))
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let needle = format!("{attr}=");
+    let mut offset = 0usize;
+    while let Some(pos) = tag[offset..].find(&needle) {
+        let abs = offset + pos;
+        let boundary_ok = abs == 0
+            || bytes[abs - 1].is_ascii_whitespace()
+            || bytes[abs - 1] == b'<';
+        let after_eq = abs + needle.len();
+        if boundary_ok && after_eq < bytes.len() {
+            let rest = tag[after_eq..].trim_start();
+            if let Some(quote) = rest.as_bytes().first().copied()
+                && (quote == b'"' || quote == b'\'')
+            {
+                let inner = &rest[1..];
+                if let Some(end) = inner.find(quote as char) {
+                    return Some(&inner[..end]);
+                }
+            }
+        }
+        offset = after_eq;
+    }
+    None
+}
+
+/// Parses Aola Star's official `config~*.xml` `<r ...>` scene entries.
+pub fn parse_official_config_xml(bytes: &[u8]) -> Vec<SceneEntry> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find("<r ") {
+        rest = &rest[start..];
+        let Some(end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..=end];
+        rest = &rest[end + 1..];
+
+        let Some(nm) = extract_xml_attr(tag, "nm").map(str::trim) else {
+            continue;
+        };
+        if nm.is_empty() || nm.len() > 80 {
+            continue;
+        }
+        let swf = extract_xml_attr(tag, "swf").unwrap_or("");
+        let mf = extract_xml_attr(tag, "mf").unwrap_or("");
+        let desc = extract_xml_attr(tag, "desc").unwrap_or("").trim();
+        let is_scene = swf.contains("scene") || mf.contains("scene") || !desc.is_empty();
+        if !is_scene {
+            continue;
+        }
+        let hidden = extract_xml_attr(tag, "cansearch")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+        out.push(SceneEntry {
+            key: nm.to_string(),
+            label: desc.to_string(),
+            hidden,
+        });
+    }
+    out
+}
+
+/// Ingests Aola Star's official `config~*.xml` into the in-memory scene catalog
+/// and persists a compact local TSV cache for instant availability on next launch.
+pub fn ingest_official_config_xml(bytes: &[u8]) -> usize {
+    let parsed = parse_official_config_xml(bytes);
+    if parsed.is_empty() {
+        return 0;
+    }
+    let count = parsed.len();
+    if let Ok(mut map) = known_scenes_map().lock() {
+        for entry in &parsed {
+            map.insert(entry.key.clone(), entry.clone());
+        }
+    }
+    if let Some(path) = official_scenes_cache_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut buf = String::with_capacity(parsed.len() * 32);
+        for e in &parsed {
+            let clean_label = e.label.replace(['\t', '\r', '\n'], " ");
+            buf.push_str(&e.key);
+            buf.push('\t');
+            buf.push_str(&clean_label);
+            buf.push('\t');
+            buf.push(if e.hidden { '1' } else { '0' });
+            buf.push('\n');
+        }
+        let _ = std::fs::write(path, buf);
+    }
+    count
+}
+
+fn known_scenes_map() -> &'static Mutex<std::collections::BTreeMap<String, SceneEntry>> {
+    KNOWN_SCENES.get_or_init(|| {
+        let mut m = std::collections::BTreeMap::new();
+        for (k, v) in [
+            ("aolasquare", "奥拉广场"),
+            ("aolatree", "奥拉之树"),
+            ("starland", "星光大道 / 梦幻星域"),
+            ("lanbaoshengdian", "蓝宝石圣殿"),
+            ("expisland", "经验岛"),
+            ("summerhotspring", "夏日温泉"),
+            ("employmenttown", "职业小镇"),
+            ("musicstar1", "音乐星"),
+            ("huanming", "幻冥界"),
+            ("huanfinal", "幻之终章"),
+            ("firedragonisland", "火龙岛"),
+            ("jiemencheng", "界门城"),
+            ("wanyeshengting", "万夜圣庭"),
+            ("jiduzuidian", "极度罪殿"),
+            ("yuyuanzhiting", "欲愿之庭"),
+            ("longzushengdian2026", "龙族圣殿"),
+            ("smileamusementpark0", "微笑游乐园"),
+            ("spacetimechallenge11", "时空挑战"),
+            ("battlehall", "对战空间"),
+            ("petclinic", "亚比医院"),
+            ("magiccollege", "魔法学院"),
+            ("hero", "英雄殿"),
+        ] {
+            m.insert(
+                k.to_string(),
+                SceneEntry {
+                    key: k.to_string(),
+                    label: v.to_string(),
+                    hidden: false,
+                },
+            );
+        }
+        if let Some(path) = official_scenes_cache_path()
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            for line in text.lines() {
+                let mut parts = line.split('\t');
+                let Some(key) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let label = parts.next().unwrap_or("").trim().to_string();
+                let hidden = parts.next().is_some_and(|v| v.trim() == "1");
+                m.insert(
+                    key.to_string(),
+                    SceneEntry {
+                        key: key.to_string(),
+                        label,
+                        hidden,
+                    },
+                );
+            }
+        }
+        Mutex::new(m)
+    })
+}
+
+pub fn set_scene_manager_ready(ready: bool) {
+    SCENE_MANAGER_READY.store(ready, Ordering::Relaxed);
+}
+
+pub fn is_scene_manager_ready() -> bool {
+    SCENE_MANAGER_READY.load(Ordering::Relaxed)
+}
+
+pub fn queue_scene_teleport(scene_key: String) {
+    let key = scene_key.trim().to_string();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut slot) = scene_teleport_slot().lock() {
+        *slot = Some(key);
+    }
+}
+
+pub fn take_pending_scene_teleport() -> Option<String> {
+    scene_teleport_slot().lock().ok()?.take()
+}
+
+pub fn record_known_scene(key: &str, label: &str) {
+    let k = key.trim();
+    if k.is_empty() || k.len() > 80 {
+        return;
+    }
+    if let Ok(mut map) = known_scenes_map().lock() {
+        let entry = map.entry(k.to_string()).or_insert_with(|| SceneEntry {
+            key: k.to_string(),
+            label: String::new(),
+            hidden: false,
+        });
+        if !label.is_empty() {
+            entry.label = label.to_string();
+        }
+    }
+}
+
+pub fn list_known_scenes() -> Vec<SceneEntry> {
+    known_scenes_map()
+        .lock()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+// ============================================================================
+// Bag Lineup Snapshot, Team Presets & One-Click Warehouse Export (`setPmBattleList`)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BagPetInfo {
+    pub id: i64,
+    pub race_id: i64,
+    pub name: String,
+    pub level: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamPreset {
+    pub name: String,
+    pub note: String,
+    pub pets: Vec<BagPetInfo>,
+}
+
+static BAG_SERVICE_READY: AtomicBool = AtomicBool::new(false);
+static PET_CLIENT_READY: AtomicBool = AtomicBool::new(false);
+static BAG_REFRESH_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CURRENT_BAG: OnceLock<Mutex<Vec<BagPetInfo>>> = OnceLock::new();
+static PENDING_BATTLE_LIST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn current_bag_slot() -> &'static Mutex<Vec<BagPetInfo>> {
+    CURRENT_BAG.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn pending_battle_list_slot() -> &'static Mutex<Option<String>> {
+    PENDING_BATTLE_LIST.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_bag_service_ready(ready: bool) {
+    BAG_SERVICE_READY.store(ready, Ordering::Relaxed);
+}
+
+pub fn is_bag_service_ready() -> bool {
+    BAG_SERVICE_READY.load(Ordering::Relaxed)
+}
+
+pub fn set_pet_client_ready(ready: bool) {
+    PET_CLIENT_READY.store(ready, Ordering::Relaxed);
+}
+
+pub fn is_pet_client_ready() -> bool {
+    PET_CLIENT_READY.load(Ordering::Relaxed)
+}
+
+pub fn request_bag_refresh() {
+    BAG_REFRESH_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+pub fn take_bag_refresh_request() -> bool {
+    BAG_REFRESH_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+pub fn update_current_bag(pets: Vec<BagPetInfo>) {
+    if let Ok(mut slot) = current_bag_slot().lock() {
+        *slot = pets;
+    }
+}
+
+pub fn current_bag() -> Vec<BagPetInfo> {
+    current_bag_slot()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+
+pub fn format_battle_list_ids(ids: &[i64]) -> Option<String> {
+    let mut parts = Vec::new();
+    for &id in ids {
+        if id > 0 && !parts.iter().any(|&x| x == id) {
+            parts.push(id);
+            if parts.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(
+        parts
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join("#"),
+    )
+}
+
+pub fn queue_apply_battle_list(ids: &[i64]) -> bool {
+    let Some(encoded) = format_battle_list_ids(ids) else {
+        return false;
+    };
+    if let Ok(mut slot) = pending_battle_list_slot().lock() {
+        *slot = Some(encoded);
+        return true;
+    }
+    false
+}
+
+pub fn take_pending_battle_list() -> Option<String> {
+    pending_battle_list_slot().lock().ok()?.take()
+}
+
+fn team_presets_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|root| std::path::PathBuf::from(root).join("AolaLauncherDev").join("team-presets.json"))
+}
+
+pub fn load_team_presets() -> Vec<TeamPreset> {
+    let Some(path) = team_presets_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(&raw)
+    else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| {
+            let name = v.get("name")?.as_str()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let note = v
+                .get("note")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            let pets = v
+                .get("pets")
+                .and_then(|p| p.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let id = p.get("id")?.as_i64()?;
+                            if id <= 0 {
+                                return None;
+                            }
+                            let race_id = p.get("race_id").and_then(|x| x.as_i64()).unwrap_or(0);
+                            let level = p.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
+                            let pet_name = p
+                                .get("name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            Some(BagPetInfo {
+                                id,
+                                race_id,
+                                name: pet_name,
+                                level,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(TeamPreset { name, note, pets })
+        })
+        .collect()
+}
+
+pub fn save_team_presets(presets: &[TeamPreset]) -> Result<(), String> {
+    let Some(path) = team_presets_path() else {
+        return Err("未找到本地配置目录".to_string());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let arr: Vec<serde_json::Value> = presets
+        .iter()
+        .map(|preset| {
+            let pets: Vec<serde_json::Value> = preset
+                .pets
+                .iter()
+                .map(|pet| {
+                    serde_json::json!({
+                        "id": pet.id,
+                        "race_id": pet.race_id,
+                        "name": pet.name,
+                        "level": pet.level,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "name": preset.name,
+                "note": preset.note,
+                "pets": pets,
+            })
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&arr).map_err(|e| format!("序列化失败：{e}"))?;
+    std::fs::write(path, json).map_err(|e| format!("写入失败：{e}"))
 }
 
 pub fn take_due_online_send() -> Option<QueuedOnlineSend> {
@@ -681,5 +1107,33 @@ mod tests {
         let (raw_cmd, raw_kind, _, _, _, _, _) = inspect_payload(&raw);
         assert_eq!(raw_cmd, "原始字节");
         assert_eq!(raw_kind, ParseKind::RawBytes);
+    }
+
+    #[test]
+    fn parses_official_config_xml_scenes() {
+        let xml = r#"<config>
+            <r nm="maintown1" rm="maintown1" swf="scene/maintown1" desc="传送核心" cansearch="true"/>
+            <r nm="happyark" rm="happyark" swf="bigscene/happyark" desc="快乐方舟" cansearch="false"/>
+            <r nm="starland" rm="starland" mf="scenemapasset/starlandmap" />
+        </config>"#
+        .as_bytes();
+        let scenes = parse_official_config_xml(xml);
+        assert_eq!(scenes.len(), 3);
+        assert_eq!(scenes[0].key, "maintown1");
+        assert_eq!(scenes[0].label, "传送核心");
+        assert!(!scenes[0].hidden);
+        assert_eq!(scenes[1].key, "happyark");
+        assert_eq!(scenes[1].label, "快乐方舟");
+        assert!(scenes[1].hidden);
+        assert_eq!(scenes[2].key, "starland");
+    }
+
+    #[test]
+    fn formats_battle_list_deduplicates_and_caps_at_six() {
+        assert_eq!(
+            format_battle_list_ids(&[101, 202, 101, 0, -5, 303, 404, 505, 606, 707]),
+            Some("101#202#303#404#505#606".to_string())
+        );
+        assert_eq!(format_battle_list_ids(&[]), None);
     }
 }

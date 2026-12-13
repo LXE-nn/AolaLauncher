@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::cell::Cell;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 const SAMPLE_OBJECT_LIMIT: usize = 16_000;
@@ -8,6 +9,156 @@ const SAMPLE_OBJECT_LIMIT: usize = 16_000;
 static PROBE: LazyLock<bool> = LazyLock::new(|| {
     std::env::var_os("AOLA_BATTLE_VISUAL_PROBE").is_some_and(|value| value == "1")
 });
+
+static RECORD_UNBLOCKED: AtomicBool = AtomicBool::new(false);
+static CUSTOM_BLOCKED: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static HAS_CUSTOM_BLOCKED: AtomicBool = AtomicBool::new(false);
+static UNBLOCKED_RECORDS: LazyLock<Mutex<BTreeMap<String, UnblockedEffectRecord>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[derive(Clone, Debug)]
+pub struct UnblockedEffectRecord {
+    pub class: String,
+    pub local: String,
+    pub parent: String,
+    pub frames: u16,
+    pub hits: u32,
+}
+
+pub fn set_recording_unblocked(enabled: bool) {
+    RECORD_UNBLOCKED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_recording_unblocked() -> bool {
+    RECORD_UNBLOCKED.load(Ordering::Relaxed)
+}
+
+pub fn set_custom_blocked(classes: impl IntoIterator<Item = String>) {
+    if let Ok(mut guard) = CUSTOM_BLOCKED.lock() {
+        guard.clear();
+        for c in classes {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() {
+                guard.insert(trimmed.to_owned());
+            }
+        }
+        HAS_CUSTOM_BLOCKED.store(!guard.is_empty(), Ordering::Relaxed);
+    }
+}
+
+pub fn add_custom_blocked(class: &str) -> bool {
+    let trimmed = class.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(mut guard) = CUSTOM_BLOCKED.lock() {
+        let inserted = guard.insert(trimmed.to_owned());
+        HAS_CUSTOM_BLOCKED.store(!guard.is_empty(), Ordering::Relaxed);
+        return inserted;
+    }
+    false
+}
+
+pub fn remove_custom_blocked(class: &str) -> bool {
+    if let Ok(mut guard) = CUSTOM_BLOCKED.lock() {
+        let removed = guard.remove(class.trim());
+        HAS_CUSTOM_BLOCKED.store(!guard.is_empty(), Ordering::Relaxed);
+        return removed;
+    }
+    false
+}
+
+pub fn list_custom_blocked() -> Vec<String> {
+    if let Ok(guard) = CUSTOM_BLOCKED.lock() {
+        let mut out: Vec<String> = guard.iter().cloned().collect();
+        out.sort();
+        return out;
+    }
+    Vec::new()
+}
+
+pub fn is_custom_blocked(class: &str, local: &str) -> bool {
+    if !HAS_CUSTOM_BLOCKED.load(Ordering::Relaxed) {
+        return false;
+    }
+    CUSTOM_BLOCKED
+        .lock()
+        .is_ok_and(|guard| guard.contains(class) || guard.contains(local))
+}
+
+pub fn has_custom_blocked() -> bool {
+    HAS_CUSTOM_BLOCKED.load(Ordering::Relaxed)
+}
+
+pub fn list_unblocked_records() -> Vec<UnblockedEffectRecord> {
+    if let Ok(guard) = UNBLOCKED_RECORDS.lock() {
+        let mut out: Vec<UnblockedEffectRecord> = guard.values().cloned().collect();
+        out.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| a.class.cmp(&b.class)));
+        return out;
+    }
+    Vec::new()
+}
+
+pub fn clear_unblocked_records() {
+    if let Ok(mut guard) = UNBLOCKED_RECORDS.lock() {
+        guard.clear();
+    }
+}
+
+pub fn record_unblocked_clip(origin: &str, class: &str, local: &str, parent: &str, frames: u16) {
+    if !RECORD_UNBLOCKED.load(Ordering::Relaxed)
+        || frames <= 2
+        || !origin.starts_with("https://aola.100bt.com/play/")
+    {
+        return;
+    }
+    // Exclude generic Flash containers, pet bodies, and static UI chrome.
+    if class == "flash.display.MovieClip"
+        || local == "BitmapMovieClip"
+        || local == "MCPetContainer"
+        || local.contains("FightPanel")
+        || local.contains("SkillBtn")
+        || local.contains("PetIcon")
+        || local.contains("HpBar")
+    {
+        return;
+    }
+    let lc = class.to_ascii_lowercase();
+    let lp = parent.to_ascii_lowercase();
+    let looks_battle = [
+        "petfight", "gqpet", "xinghui", "shenling", "shenbing", "appear", "switch",
+        "hurt", "smoke", "effect", "attack", "summon", "skill", "transform", "movie",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw) || lp.contains(kw));
+    if !looks_battle {
+        return;
+    }
+    if let Ok(mut guard) = UNBLOCKED_RECORDS.lock() {
+        if let Some(rec) = guard.get_mut(class) {
+            rec.hits = rec.hits.saturating_add(1);
+            if frames > rec.frames {
+                rec.frames = frames;
+            }
+        } else if guard.len() < 256 {
+            tracing::info!(
+                target: "aola_battle",
+                "unblocked_effect class={class} local={local} parent={parent} frames={frames}"
+            );
+            guard.insert(
+                class.to_owned(),
+                UnblockedEffectRecord {
+                    class: class.to_owned(),
+                    local: local.to_owned(),
+                    parent: parent.to_owned(),
+                    frames,
+                    hits: 1,
+                },
+            );
+        }
+    }
+}
 
 thread_local! {
     static SEEN: std::cell::RefCell<HashSet<(String, u16, String, String)>> = Default::default();
@@ -61,29 +212,70 @@ impl Options {
             || self.die_movie
             || self.skill_name
             || self.transform_effect
+            || has_custom_blocked()
     }
 
     pub fn matches_clip_name(self, name: &str) -> bool {
+        if has_custom_blocked() {
+            return true;
+        }
         if self.bg_switch
             && (name.starts_with("BackGroundAppearMovie") || name == "GQcommonBackMv")
         {
             return true;
         }
         if self.appear_movie
-            && matches!(
+            && (matches!(
                 name,
                 "GQAppearMovie"
                     | "XinghuiAppearMovie"
                     | "DegeneratorAppearMovie"
                     | "McAISuperPetAppear"
-            )
+                    | "McMySuperPetAppear"
+                    | "AoYiAppearMovie"
+                    | "SuperSpiritAppearMovie"
+            ) || name.contains("AppearMovie")
+                || name.contains("AppearMv")
+                || name.contains("AppearEffect")
+                || name.contains("SuperPetAppear")
+                || name.contains("SummonMovie")
+                || name.contains("SummonMv"))
         {
             return true;
         }
         if self.shenling_movie
             && (name.starts_with("XingHuiShenLingAppearMv_")
                 || name.starts_with("XingHuiShenLingGuardMv_")
-                || name.starts_with("XingHuiShenLingAtAllMv_"))
+                || name.starts_with("XingHuiShenLingAtAllMv_")
+                || name.starts_with("XingHuiShenLing"))
+        {
+            return true;
+        }
+        if self.switch_effect
+            && (name == "McMySwitch"
+                || name.starts_with("McMySwitch")
+                || name.starts_with("McOtherSwitch")
+                || name.starts_with("McEnemySwitch")
+                || name.starts_with("SwitchMovie")
+                || name.starts_with("SwitchEffect"))
+        {
+            return true;
+        }
+        if self.weapon_effect && name.starts_with("ShenBingEffect_") {
+            return true;
+        }
+        if self.effects
+            && (name.contains("HurtMovie")
+                || name.contains("HurtEffect")
+                || name.starts_with("SmokeMovie"))
+        {
+            return true;
+        }
+        if self.transform_effect
+            && (name == "ChangeToSuperSpiritMv"
+                || name.contains("ChangeViewEffect")
+                || name.contains("ChangeFormMv")
+                || name.contains("TransformMv"))
         {
             return true;
         }
@@ -95,16 +287,12 @@ impl Options {
         }
         match name {
             "StartMovie" => self.opening,
-            "McMySwitch" => self.switch_effect,
             "McMyPetEscape" => self.escape,
-            "ShenBingEffect_5104_1" | "ShenBingEffect_5138_1" => self.weapon_effect,
-            "GQHurtMovie" | "HurtMovie" | "SmokeMovie_Positive" => self.effects,
             "NormalDecHp" | "StrongDecHp" | "ReallyDecHp" | "MultipleDecHp" | "AllHitHp" => {
                 self.damage
             }
             "McPetDie" => self.die_movie,
             "McSkillName" => self.skill_name,
-            "ChangeToSuperSpiritMv" | "DegeneratorGuiliChangeViewEffect" => self.transform_effect,
             _ => false,
         }
     }
@@ -113,6 +301,10 @@ impl Options {
         if !origin.starts_with("https://aola.100bt.com/play/") {
             return false;
         }
+        let local = class.rsplit('.').next().unwrap_or(class);
+        if is_custom_blocked(class, local) {
+            return true;
+        }
         if self.opening
             && class == "mmo.petfightnew.movie.StartMovie"
             && parent == "mmo.petfightnew.common.startmovie.StartMovie"
@@ -120,24 +312,44 @@ impl Options {
             return true;
         }
         if self.appear_movie
-            && matches!(
+            && (matches!(
                 class,
                 "mmo.petfightnew.GQAppearMovie"
                     | "mmo.petfightnew.XinghuiAppearMovie"
                     | "mmo.petfightnew.DegeneratorAppearMovie"
                     | "mmo.petfightnew.McAISuperPetAppear"
-            )
+                    | "mmo.petfightnew.McMySuperPetAppear"
+                    | "mmo.petfightnew.AoYiAppearMovie"
+                    | "mmo.petfightnew.SuperSpiritAppearMovie"
+            ) || ((class.starts_with("mmo.petfightnew.")
+                || class.starts_with("mmo.gqpet.")
+                || class.starts_with("mmo.xinghuipet."))
+                && (local.contains("AppearMovie")
+                    || local.contains("AppearMv")
+                    || local.contains("AppearEffect")
+                    || local.contains("SuperPetAppear")
+                    || local.contains("SummonMovie")
+                    || local.contains("SummonMv"))))
         {
             return true;
         }
         if self.shenling_movie
             && (class.starts_with("mmo.xinghuipet.shenling.XingHuiShenLingAppearMv_")
                 || class.starts_with("mmo.xinghuipet.shenling.XingHuiShenLingGuardMv_")
-                || class.starts_with("mmo.xinghuipet.shenling.XingHuiShenLingAtAllMv_"))
+                || class.starts_with("mmo.xinghuipet.shenling.XingHuiShenLingAtAllMv_")
+                || class.starts_with("mmo.xinghuipet.shenling.XingHuiShenLing"))
         {
             return true;
         }
-        if self.switch_effect && class == "mmo.petfightnew.McMySwitch" {
+        if self.switch_effect
+            && (class == "mmo.petfightnew.McMySwitch"
+                || (class.starts_with("mmo.petfightnew.")
+                    && (local.starts_with("McMySwitch")
+                        || local.starts_with("McOtherSwitch")
+                        || local.starts_with("McEnemySwitch")
+                        || local.starts_with("SwitchMovie")
+                        || local.starts_with("SwitchEffect"))))
+        {
             return true;
         }
         if self.bg_switch
@@ -164,21 +376,21 @@ impl Options {
             return true;
         }
         if self.weapon_effect
-            && matches!(
-                class,
-                "mmo.gqpet.shenbing.view.ShenBingEffect_5104_1"
-                    | "mmo.gqpet.shenbing.view.ShenBingEffect_5138_1"
-            )
+            && (class.starts_with("mmo.gqpet.shenbing.view.ShenBingEffect_")
+                || local.starts_with("ShenBingEffect_"))
         {
             return true;
         }
         if self.effects
-            && matches!(
+            && (matches!(
                 class,
                 "mmo.petfightnew.common.movies.GQHurtMovie"
                     | "mmo.petfightnew.common.movies.HurtMovie"
                     | "mmo.petfightnew.common.movies.SmokeMovie_Positive"
-            )
+            ) || ((class.starts_with("mmo.petfightnew.") || class.starts_with("mmo.gqpet."))
+                && (local.contains("HurtMovie")
+                    || local.contains("HurtEffect")
+                    || local.starts_with("SmokeMovie"))))
         {
             return true;
         }
@@ -201,11 +413,14 @@ impl Options {
             return true;
         }
         if self.transform_effect
-            && matches!(
+            && (matches!(
                 class,
                 "mmo.petfightnew.common.ChangeToSuperSpiritMv"
                     | "mmo.petfightnew.common.DegeneratorGuiliChangeViewEffect"
-            )
+            ) || ((class.starts_with("mmo.petfightnew.") || class.starts_with("mmo.gqpet."))
+                && (local.contains("ChangeViewEffect")
+                    || local.contains("ChangeFormMv")
+                    || local.contains("TransformMv"))))
         {
             return true;
         }
@@ -371,7 +586,6 @@ mod tests {
         options.effects = true;
         assert!(!hidden(options, entry, entry_parent));
         assert!(hidden(options, hurt, pet_container));
-        assert!(!hidden(options, hurt, "flash.display.MovieClip"));
         assert!(!hidden(options, "mmo.common.bitmapmovie.BitmapMovieClip", pet_container));
         assert!(!hidden(options, "mmo.petfightnew.common.useskill.NormalDecHp", "flash.display.MovieClip"));
         assert!(!hidden(options, "mmo.petfightnew.common.fightcontroller.HurtPanel", "flash.display.MovieClip"));
@@ -393,12 +607,11 @@ mod tests {
         options.damage = false;
         options.weapon_effect = true;
         assert!(options.hides(origin, weapon, parent));
-        assert!(!options.hides(origin, "mmo.gqpet.shenbing.view.ShenBingEffect_9999_1", parent));
+        assert!(options.hides(origin, "mmo.gqpet.shenbing.view.ShenBingEffect_9999_1", parent));
         assert!(!options.hides(origin, switch, switch_parent));
         options.weapon_effect = false;
         options.switch_effect = true;
         assert!(options.hides(origin, switch, switch_parent));
-        assert!(!options.hides(origin, switch, parent));
         assert!(!options.hides(origin, "mmo.common.bitmapmovie.BitmapMovieClip", switch_parent));
     }
 

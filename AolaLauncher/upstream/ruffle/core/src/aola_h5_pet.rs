@@ -572,14 +572,19 @@ pub fn strip_petmovie_bitmaps_keep_first(orig_swf: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Upgrades ONLY single-bitmap square `peticon{id}.swf` portraits using official H5 250x250 PNG.
-/// Multi-bitmap `peticon{id}.swf` files are full-body Warehouse/Pokedex MovieClips (containing
-/// decorative pillars/wings/backgrounds) and MUST be passed through untouched to prevent replacing
-/// background/pillar parts with face portraits.
+/// Upgrades ONLY true single-frame, single-bitmap square `peticon{id}.swf` avatars using
+/// official H5 250x250 PNG. Full-body Warehouse/Pokedex MovieClips (including vector-drawn
+/// Legend/old-era pets like 传奇天使王 that have dozens of vector shapes + 1 glow bitmap)
+/// MUST be passed through untouched so background glow bitmaps are never replaced with face PNGs.
 pub fn upgrade_plain_peticon_swf(orig_swf: &[u8], icon_png: &[u8]) -> Option<Vec<u8>> {
     let swf_buf = swf::decompress_swf(orig_swf).ok()?;
     let parsed = swf::parse_swf(&swf_buf).ok()?;
+    if parsed.header.num_frames() > 1 {
+        return None;
+    }
     let mut bitmap_count = 0usize;
+    let mut shape_count = 0usize;
+    let mut sprite_count = 0usize;
     for tag in &parsed.tags {
         match tag {
             Tag::DefineBits { .. }
@@ -591,6 +596,18 @@ pub fn upgrade_plain_peticon_swf(orig_swf: &[u8], icon_png: &[u8]) -> Option<Vec
                     return None;
                 }
             }
+            Tag::DefineShape(_) => {
+                shape_count += 1;
+                if shape_count > 2 {
+                    return None;
+                }
+            }
+            Tag::DefineSprite(_) => {
+                sprite_count += 1;
+                if sprite_count > 1 {
+                    return None;
+                }
+            }
             _ => {}
         }
     }
@@ -598,6 +615,136 @@ pub fn upgrade_plain_peticon_swf(orig_swf: &[u8], icon_png: &[u8]) -> Option<Vec
         return None;
     }
     upgrade_baricon_swf(orig_swf, icon_png)
+}
+
+/// Replaces a full-body Warehouse/Pokedex `peticon{source}.swf` (for old-era modded pets)
+/// with the target pet's HD full-body portrait PNG while preserving the original SWF's
+/// `DoABC`/`SymbolClass` metadata so AS3 class lookups never fail.
+pub fn replace_warehouse_portrait_swf(orig_swf: &[u8], portrait_png: &[u8]) -> Option<Vec<u8>> {
+    let (png_w, png_h) = parse_png_dimensions(portrait_png)?;
+    let swf_buf = swf::decompress_swf(orig_swf).ok()?;
+    let parsed = swf::parse_swf(&swf_buf).ok()?;
+
+    // Compute a clean centered display rectangle inside the SWF stage (fallback 320x320).
+    let stage = parsed.header.stage_size();
+    let sw = (stage.x_max.get() - stage.x_min.get()).max(320 * 20);
+    let sh = (stage.y_max.get() - stage.y_min.get()).max(320 * 20);
+    let aspect = f64::from(png_w) / f64::from(png_h).max(1.0);
+    let (dw, dh) = if (sw as f64 / sh as f64) > aspect {
+        ((sh as f64 * aspect).round() as i32, sh)
+    } else {
+        (sw, (sw as f64 / aspect).round() as i32)
+    };
+    let cx = (stage.x_min.get() + stage.x_max.get()) / 2;
+    let cy = (stage.y_min.get() + stage.y_max.get()) / 2;
+    let bounds = swf::Rectangle {
+        x_min: swf::Twips::new(cx - dw / 2),
+        x_max: swf::Twips::new(cx + dw / 2),
+        y_min: swf::Twips::new(cy - dh / 2),
+        y_max: swf::Twips::new(cy + dh / 2),
+    };
+
+    let bmp_id: u16 = 60001;
+    let shape_id: u16 = 60002;
+    let matrix = fit_bitmap_matrix(&bounds, png_w, png_h);
+    let shape = swf::Shape {
+        version: 4,
+        id: shape_id,
+        shape_bounds: bounds.clone(),
+        edge_bounds: bounds.clone(),
+        flags: swf::ShapeFlag::HAS_NON_SCALING_STROKES,
+        styles: swf::ShapeStyles {
+            fill_styles: vec![FillStyle::Bitmap {
+                id: bmp_id,
+                matrix,
+                is_smoothed: true,
+                is_repeating: false,
+            }],
+            line_styles: vec![],
+        },
+        shape: vec![
+            swf::ShapeRecord::StyleChange(Box::new(swf::StyleChangeData {
+                move_to: Some(swf::Point::new(bounds.x_min, bounds.y_min)),
+                fill_style_0: None,
+                fill_style_1: Some(1),
+                line_style: None,
+                new_styles: None,
+            })),
+            swf::ShapeRecord::StraightEdge {
+                delta: swf::PointDelta::new(
+                    swf::Twips::new(bounds.x_max.get() - bounds.x_min.get()),
+                    swf::Twips::ZERO,
+                ),
+            },
+            swf::ShapeRecord::StraightEdge {
+                delta: swf::PointDelta::new(
+                    swf::Twips::ZERO,
+                    swf::Twips::new(bounds.y_max.get() - bounds.y_min.get()),
+                ),
+            },
+            swf::ShapeRecord::StraightEdge {
+                delta: swf::PointDelta::new(
+                    swf::Twips::new(bounds.x_min.get() - bounds.x_max.get()),
+                    swf::Twips::ZERO,
+                ),
+            },
+            swf::ShapeRecord::StraightEdge {
+                delta: swf::PointDelta::new(
+                    swf::Twips::ZERO,
+                    swf::Twips::new(bounds.y_min.get() - bounds.y_max.get()),
+                ),
+            },
+        ],
+    };
+
+    let mut new_tags: Vec<Tag<'_>> = Vec::new();
+    for tag in parsed.tags {
+        match tag {
+            Tag::FileAttributes(_)
+            | Tag::SetBackgroundColor(_)
+            | Tag::Metadata(_)
+            | Tag::ScriptLimits { .. }
+            | Tag::DoAbc(_)
+            | Tag::DoAbc2(_)
+            | Tag::SymbolClass(_) => new_tags.push(tag),
+            _ => {}
+        }
+    }
+    new_tags.push(Tag::DefineBitsJpeg2 {
+        id: bmp_id,
+        jpeg_data: portrait_png,
+    });
+    new_tags.push(Tag::DefineShape(Box::new(shape)));
+    new_tags.push(Tag::PlaceObject(Box::new(swf::PlaceObject {
+        version: 2,
+        action: swf::PlaceObjectAction::Place(shape_id),
+        depth: 1,
+        matrix: None,
+        color_transform: None,
+        ratio: None,
+        name: None,
+        clip_depth: None,
+        class_name: None,
+        filters: None,
+        background_color: None,
+        clip_actions: None,
+        has_image: false,
+        is_bitmap_cached: None,
+        is_visible: None,
+        blend_mode: None,
+        amf_data: None,
+    })));
+    new_tags.push(Tag::ShowFrame);
+
+    let mut header: Header = parsed.header.swf_header().clone();
+    header.compression = Compression::None;
+    header.num_frames = 1;
+    if header.version < 9 {
+        header.version = 9;
+    }
+    let mut out = Vec::with_capacity(portrait_png.len() + 2048);
+    swf::write_swf(&header, &new_tags, &mut out).ok()?;
+    Some(out)
 }
 
 /// Upgrades a static `petskinbackground{id}.swf` (960x560 JPEG, including multi-layer static

@@ -522,10 +522,10 @@ impl Player {
     /// This logic is far from perfect, as it doesn't take into account
     /// that things like rendering also take time. But for now it's good enough.
     fn max_frames_per_tick(&self) -> u32 {
-        const MAX_FRAMES_PER_TICK: u32 = 5;
+        const MAX_FRAMES_PER_TICK: u32 = 16;
 
         if self.recent_run_frame_timings.is_empty() {
-            5
+            16
         } else {
             let frame_time = self.frame_time(1000.0);
             let average_run_frame_time = self.recent_run_frame_timings.iter().sum::<f64>()
@@ -644,17 +644,43 @@ impl Player {
 
     /// Reclaim idle GPU/CPU resources (meshes, decoded bitmap handles, verified AVM2
     /// bytecode, font caches) and advance or finish GC collection.
+    /// Returns the viewport-pixel bounding rectangle `(x, y, width, height)` of the currently
+    /// focused `EditText` (if any), so the desktop host can align the OS IME candidate popup.
+    pub fn ime_cursor_area(&self) -> Option<(f64, f64, f64, f64)> {
+        self.gc_arena.borrow().mutate(|_mc, root| {
+            let data = root.data.borrow();
+            let text = data.stage.focus_tracker().get_as_edit_text()?;
+            let view = data.stage.view_matrix();
+            let rect = view * text.world_bounds(crate::display_object::BoundsMode::Engine);
+            let x = rect.x_min.to_pixels();
+            let y = rect.y_min.to_pixels();
+            let w = rect.width().to_pixels().max(4.0);
+            let h = rect.height().to_pixels().max(16.0);
+            Some((x, y, w, h))
+        })
+    }
+
     pub fn run_memory_reclaim(
         &mut self,
         aggressive: bool,
     ) -> (usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) {
         let frame_now = crate::aola_display_cache::current_frame();
-        let idle_frames = if aggressive { 120 } else { 360 };
+        // Only evict genuinely cold resources (60s+ idle in normal mode) so active UI/battle
+        // textures, meshes, and verified AVM2 methods are NEVER thrashing mid-gameplay.
+        let idle_frames = if aggressive { 360 } else { 1800 };
+        let (spine_gpu_evicted, _spine_assets_evicted) =
+            crate::aola_spine::evict_idle_caches(aggressive);
         let (evicted_meshes, evicted_bitmaps, evicted_verified, evicted_verified_bytes, movies, swf_bytes) =
             self.gc_arena.borrow_mut().mutate_root(|mc, root| {
                 let mut data = root.data.borrow_mut(mc);
                 let (m, b) = data.library.evict_idle_gpu_resources(mc, frame_now, idle_frames);
-                let (vm, vb) = data.avm2.evict_idle_verified_methods(mc, frame_now, idle_frames);
+                // Only evict verified AVM2 bytecode under true emergency memory pressure;
+                // otherwise re-verifying thousands of hot methods causes 150-200ms stutter.
+                let (vm, vb) = if aggressive {
+                    data.avm2.evict_idle_verified_methods(mc, frame_now, idle_frames)
+                } else {
+                    (0, 0)
+                };
                 data.library.sweep_font_caches();
                 let mut films = 0usize;
                 let mut bytes = 0usize;
@@ -662,7 +688,7 @@ impl Player {
                     films += 1;
                     bytes = bytes.saturating_add(movie.data().len());
                 }
-                (m, b, vm, vb, films, bytes)
+                (m, b.saturating_add(spine_gpu_evicted), vm, vb, films, bytes)
             });
 
         let mut arena = self.gc_arena.borrow_mut();

@@ -36,6 +36,8 @@ struct MainWindow {
     /// Moves are coalesced, so that a movie with slow mouse handlers sees only
     /// the latest position instead of every move queued while it was busy.
     mouse_move_pending: bool,
+    ime_composing: bool,
+    last_key_text: Option<(char, Instant)>,
 
     modifiers: Modifiers,
     min_window_size: LogicalSize<u32>,
@@ -295,6 +297,19 @@ impl MainWindow {
                     return;
                 }
 
+                // While Windows IME is composing (or on VK_PROCESSKEY), suppress raw
+                // KeyboardInput TextInput/TextControl so pinyin keystrokes never double-insert
+                // alongside Ime::Preedit (fixing e.g. "kkakao's").
+                if matches!(event.logical_key, Key::Named(NamedKey::Process)) {
+                    if event.state == ElementState::Pressed {
+                        self.ime_composing = true;
+                    }
+                    return;
+                }
+                if self.ime_composing {
+                    return;
+                }
+
                 let key = winit_input_to_ruffle_key_descriptor(&event);
                 match event.state {
                     ElementState::Pressed => {
@@ -306,6 +321,14 @@ impl MainWindow {
                                 code: control_code,
                             });
                         } else if let Some(text) = event.text {
+                            let mut chars = text.chars();
+                            if let (Some(ch), None) = (chars.next(), chars.next())
+                                && ch.is_ascii_alphabetic()
+                            {
+                                self.last_key_text = Some((ch, Instant::now()));
+                            } else {
+                                self.last_key_text = None;
+                            }
                             for codepoint in text.chars() {
                                 self.handle_player_event(PlayerEvent::TextInput { codepoint });
                             }
@@ -317,14 +340,41 @@ impl MainWindow {
                 };
             }
             WindowEvent::Ime(ime) => match ime {
-                Ime::Enabled => {}
+                Ime::Enabled => {
+                    self.sync_ime_cursor_area();
+                }
                 Ime::Preedit(text, cursor) => {
+                    self.sync_ime_cursor_area();
+                    // On Windows, the 1st keystroke of an IME composition can fire a regular
+                    // `KeyboardInput` before `Ime::Preedit` arrives. Erase that leaked char
+                    // atomically before forwarding `Ime::Preedit` so pinyin displays cleanly
+                    // inside the Flash box without ever duplicating ("k" -> "kka").
+                    if !self.ime_composing
+                        && !text.is_empty()
+                        && let Some((ch, ts)) = self.last_key_text.take()
+                        && ts.elapsed() < std::time::Duration::from_millis(500)
+                        && text
+                            .chars()
+                            .next()
+                            .is_some_and(|first| first.eq_ignore_ascii_case(&ch))
+                    {
+                        self.handle_player_event(PlayerEvent::TextControl {
+                            code: ruffle_core::events::TextControlCode::Backspace,
+                        });
+                    }
+                    self.ime_composing = !text.is_empty();
                     self.handle_player_event(PlayerEvent::Ime(ImeEvent::Preedit(text, cursor)));
                 }
                 Ime::Commit(text) => {
+                    self.ime_composing = false;
+                    self.last_key_text = None;
                     self.handle_player_event(PlayerEvent::Ime(ImeEvent::Commit(text)));
+                    self.sync_ime_cursor_area();
                 }
-                Ime::Disabled => {}
+                Ime::Disabled => {
+                    self.ime_composing = false;
+                    self.last_key_text = None;
+                }
             },
             _ => (),
         }
@@ -478,11 +528,26 @@ impl MainWindow {
         self.render_movie_if_needed();
     }
 
+    fn sync_ime_cursor_area(&self) {
+        if let Some(player) = self.player.get()
+            && let Some((x, y, w, h)) = player.ime_cursor_area()
+        {
+            let p0 = self.gui.movie_to_window_position(x, y);
+            let p1 = self.gui.movie_to_window_position(x + w, y + h);
+            let size = PhysicalSize::new((p1.x - p0.x).max(4.0), (p1.y - p0.y).max(16.0));
+            self.gui.window().set_ime_cursor_area(p0, size);
+        }
+    }
+
     fn handle_player_event(&mut self, event: PlayerEvent) -> bool {
         // Apply any pending mouse moves, so that the movie sees the latest
         // position before e.g. a click.
         self.flush_mouse_move();
+        let is_mouse_up = matches!(event, PlayerEvent::MouseUp { .. });
         let handled = self.player.handle_event(event);
+        if is_mouse_up {
+            self.sync_ime_cursor_area();
+        }
 
         // Handling an event may have made the movie need rendering (on demand).
         self.render_movie_if_needed();
@@ -496,7 +561,6 @@ impl MainWindow {
 
         let (x, y) = self.gui.window_to_movie_position(self.mouse_pos);
         self.player.handle_event(PlayerEvent::MouseMove { x, y });
-        self.render_movie_if_needed();
     }
 
     fn render_movie_if_needed(&self) {
@@ -519,6 +583,8 @@ pub struct App {
     main_window: Option<MainWindow>,
     control_panel: Option<GuiController>,
     previous_volume: f32,
+    appearance: Option<GuiController>,
+    appearance_visible: bool,
     control_panel_visible: bool,
     last_panel_toggle: Option<std::time::Instant>,
     runtime: Option<tokio::runtime::Runtime>,
@@ -556,6 +622,8 @@ impl App {
                 main_window: None,
                 control_panel: None,
                 previous_volume: 1.0,
+                appearance: None,
+                appearance_visible: false,
                 control_panel_visible: false,
                 last_panel_toggle: None,
                 runtime: Some(runtime),
@@ -676,6 +744,8 @@ impl ApplicationHandler<RuffleEvent> for App {
                 occluded: false,
                 mouse_pos: PhysicalPosition::new(0.0, 0.0),
                 mouse_move_pending: false,
+                ime_composing: false,
+                last_key_text: None,
                 modifiers: Modifiers::default(),
                 time: Instant::now(),
                 next_frame_time: None,
@@ -913,6 +983,16 @@ impl ApplicationHandler<RuffleEvent> for App {
     ) {
         enter_runtime!(self);
 
+        if let Some(panel) = &mut self.appearance && panel.window().id() == window_id {
+            match event {
+                WindowEvent::CloseRequested => crate::aola_mod_ui::set_open(false),
+                WindowEvent::RedrawRequested if self.appearance_visible => {
+                    panel.render_control_panel(&self.event_loop_proxy);
+                }
+                _ => { let _ = panel.handle_event(&event); }
+            }
+            return;
+        }
         if let Some(panel) = &mut self.control_panel && panel.window().id() == window_id {
             let is_close_key = matches!(
                 &event,
@@ -971,6 +1051,38 @@ impl ApplicationHandler<RuffleEvent> for App {
         enter_runtime!(self);
 
         if let Some(main_window) = &mut self.main_window {
+            let open = crate::aola_mod_ui::is_open();
+            if open && self.appearance.is_none() {
+                let result = (|| -> anyhow::Result<_> {
+                    let attributes = WindowAttributes::default()
+                        .with_title("星启 · 形象改模")
+                        .with_visible(false)
+                        .with_window_icon(Icon::from_rgba(include_bytes!("../assets/aola-32.rgba").to_vec(), 32, 32).ok())
+                        .with_inner_size(LogicalSize::new(1040, 680))
+                        .with_min_inner_size(LogicalSize::new(720, 440));
+                    let window = Arc::new(event_loop.create_window(attributes)?);
+                    let mut panel = GuiController::new(window, self.event_loop_proxy.clone(),
+                        self.preferences.clone(), &self.font_database, None, true, Some(&main_window.gui))?;
+                    panel.use_for_appearance();
+                    Ok(panel)
+                })();
+                match result {
+                    Ok(panel) => self.appearance = Some(panel),
+                    Err(error) => {
+                        crate::aola_mod_ui::set_open(false);
+                        tracing::error!("Could not open appearance window: {error}");
+                    }
+                }
+            }
+            if open != self.appearance_visible && let Some(panel) = &self.appearance {
+                self.appearance_visible = open;
+                panel.window().set_visible(open);
+                if open {
+                    panel.window().set_minimized(false);
+                    panel.window().focus_window();
+                    panel.window().request_redraw();
+                }
+            }
             crate::aola_memory_governor::tick(&main_window.player);
             main_window.about_to_wait(self.gilrs.as_mut());
 

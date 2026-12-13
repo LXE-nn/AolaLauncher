@@ -721,11 +721,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         });
         if *EXPIRE_IDLE_TEXTURES {
             self.texture_pool
-                .expire_idle_textures_with_budget(45, 10, 96 * 1024 * 1024, 4);
+                .expire_idle_textures_with_budget(40, 8, 64 * 1024 * 1024, 4);
             self.offscreen_texture_pool
-                .expire_idle_textures_with_budget(20, 5, 32 * 1024 * 1024, 2);
+                .expire_idle_textures_with_budget(20, 5, 24 * 1024 * 1024, 2);
             self.cab_texture_pool
-                .expire_idle_textures_with_budget(30, 10, 24 * 1024 * 1024, 4);
+                .expire_idle_textures_with_budget(25, 8, 16 * 1024 * 1024, 4);
         }
         let full_probe = tracing::enabled!(target: "aola_memory", tracing::Level::INFO);
         let summary_probe = tracing::enabled!(target: "aola_mem_summary", tracing::Level::INFO);

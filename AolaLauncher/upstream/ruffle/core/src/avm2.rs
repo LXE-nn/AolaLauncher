@@ -203,6 +203,9 @@ pub struct Avm2<'gc> {
     /// live developer-tool sending and authoritative battle snapshots.
     pub(crate) aola_socket_server: Option<Object<'gc>>,
     pub(crate) aola_fight_data: Option<Object<'gc>>,
+    pub(crate) aola_scene_manager: Option<Object<'gc>>,
+    pub(crate) aola_pet_data_service: Option<Object<'gc>>,
+    pub(crate) aola_pet_client: Option<Object<'gc>>,
 }
 
 impl<'gc> Avm2<'gc> {
@@ -255,6 +258,9 @@ impl<'gc> Avm2<'gc> {
             verified_methods: Vec::new(),
             aola_socket_server: None,
             aola_fight_data: None,
+            aola_scene_manager: None,
+            aola_pet_data_service: None,
+            aola_pet_client: None,
         }
     }
 

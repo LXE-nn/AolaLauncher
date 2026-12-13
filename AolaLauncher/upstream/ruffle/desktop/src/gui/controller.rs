@@ -47,6 +47,7 @@ pub struct GuiController {
     // Use this instead.
     size: PhysicalSize<u32>,
     /// If this is set, we should not render the main menu.
+    appearance_window: bool,
     no_gui: bool,
     theme_controller: ThemeController,
     #[cfg(feature = "tracy_images")]
@@ -195,6 +196,7 @@ impl GuiController {
             surface_format,
             movie_view_renderer,
             size,
+            appearance_window: false,
             no_gui,
             theme_controller,
             #[cfg(feature = "tracy_images")]
@@ -212,6 +214,16 @@ impl GuiController {
 
     pub fn file_picker(&self) -> FilePicker {
         self.gui.dialogs.file_picker()
+    }
+
+    pub fn use_for_appearance(&mut self) {
+        self.appearance_window = true;
+        let window = Arc::downgrade(&self.window);
+        self.egui_winit.egui_ctx().set_request_repaint_callback(move |request| {
+            if request.delay.is_zero() && let Some(window) = window.upgrade() {
+                window.request_redraw();
+            }
+        });
     }
 
     pub fn window(&self) -> &Arc<Window> {
@@ -346,6 +358,8 @@ impl GuiController {
     }
 
     pub fn render(&mut self, player: Option<MutexGuard<Player>>) {
+        #[cfg(windows)]
+        if player.is_some(){crate::aola_mod_ui::play_cutin(&self.window);}
         self.render_window(player, None);
     }
 
@@ -413,6 +427,10 @@ impl GuiController {
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         let show_menu = self.window.fullscreen().is_none() && !self.no_gui;
         let mut full_output = self.egui_winit.egui_ctx().run_ui(raw_input, |ui| {
+            if self.appearance_window {
+                crate::aola_mod_ui::show(ui);
+                return;
+            }
             if let Some(events) = panel_events {
                 let mut visuals = egui::Visuals::dark();
                 visuals.panel_fill = egui::Color32::from_rgb(17, 27, 28);

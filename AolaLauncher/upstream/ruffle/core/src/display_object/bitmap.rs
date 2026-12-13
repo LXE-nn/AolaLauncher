@@ -132,6 +132,72 @@ pub struct BitmapGraphicData<'gc> {
 }
 
 impl<'gc> Bitmap<'gc> {
+    fn appearance_anchor(self) -> (crate::display_object::DisplayObject<'gc>, ruffle_render::matrix::Matrix) {
+        use crate::avm2::object::TObject as _;
+        let mut rel_mat = self.base().matrix();
+        let mut anchor: crate::display_object::DisplayObject<'gc> = self.into();
+        let mut stepped = false;
+        for _ in 0..12 {
+            let Some(p) = anchor.parent() else {
+                break;
+            };
+            let p_movie = p.movie();
+            let p_url = p_movie.url();
+            let p_is_asset_swf = p_url.contains("petmovie") || p_url.contains("fightassets");
+            let p_local = p
+                .object2()
+                .map(|o| o.instance_class().name().local_name().to_utf8_lossy().into_owned());
+            let is_battle_root = p_local.as_deref() == Some("MCPetContainer");
+            let is_pet_wrapper = p_local.as_deref().is_some_and(|n| {
+                n.starts_with("PetMovie") || n == "BitmapMovieClip" || n.starts_with("pet")
+            });
+
+            if is_battle_root {
+                // Rock-solid battle anchor: every battle pet (normal or modded) locks onto its
+                // MCPetContainer so frame swaps / action changes never jitter or reset clocks.
+                if !std::ptr::eq(anchor.as_ptr(), self.as_ptr()) {
+                    rel_mat = anchor.base().matrix() * rel_mat;
+                }
+                anchor = p;
+                break;
+            }
+            if p_is_asset_swf || is_pet_wrapper {
+                if !std::ptr::eq(anchor.as_ptr(), self.as_ptr()) {
+                    rel_mat = anchor.base().matrix() * rel_mat;
+                }
+                anchor = p;
+                stepped = true;
+                continue;
+            }
+            // Step ONE level above the outermost `petmovie` / `PetMovie*` / `BitmapMovieClip`
+            // wrapper into its static panel holder (as long as `p` is NOT `Stage`), so any
+            // per-frame `(x, y)` offset on the wrapper itself is also cancelled out by `rel_mat`.
+            if p.parent().is_some() {
+                if !std::ptr::eq(anchor.as_ptr(), self.as_ptr()) {
+                    rel_mat = anchor.base().matrix() * rel_mat;
+                }
+                anchor = p;
+            } else if !stepped {
+                anchor = p;
+            }
+            break;
+        }
+        (anchor, rel_mat)
+    }
+
+    pub(crate) fn battle_filter_bounds(self, matrix: ruffle_render::matrix::Matrix,
+        stage: ruffle_render::matrix::Matrix) -> Option<Rectangle<Twips>> {
+        use crate::avm2::object::TObject as _;
+        let obj = self.bitmap_data().object2()?;
+        let class = obj.instance_class().name().local_name();
+        if !class.starts_with(ruffle_wstr::WStr::from_units(b"pet")) { return None; }
+        let (key, action, true, _) = crate::aola_spine::resolve_class_binding(&class.to_utf8_lossy())? else { return None; };
+        let (resource, asset) = crate::aola_local_appearance::visual(&key)?;
+        let (anchor, rel) = self.appearance_anchor();
+        asset.battle_filter_rect(&resource, &action, anchor.as_ptr() as usize,
+            rel * self.self_bounds(BoundsMode::Engine), matrix * rel.inverse()?, stage)
+    }
+
     /// Create a `Bitmap` with dynamic bitmap data.
     ///
     /// If `bitmap_data` is provided, the associated `bitmap_handle` must match
@@ -403,7 +469,7 @@ impl<'gc> TDisplayObject<'gc> for Bitmap<'gc> {
             return;
         }
 
-        if crate::aola_h5_pet::is_enabled()
+        if (crate::aola_h5_pet::is_enabled() || crate::aola_local_appearance::has_packs() || crate::aola_local_appearance::sample_id() != 0)
             && !context.commands.drawing_mask()
             && let Some(bmd_obj) = self.0.bitmap_data.get().object2()
         {
@@ -413,32 +479,23 @@ impl<'gc> TDisplayObject<'gc> for Bitmap<'gc> {
                 || local.starts_with(ruffle_wstr::WStr::from_units(b"pet"))
             {
                 let cls_name = local.to_utf8_lossy();
+                if crate::aola_local_appearance::sample_id() != 0
+                    && let Some((key, action, _, _)) = crate::aola_spine::resolve_class_binding(&cls_name)
+                    && let Some(id) = key.split_once(':').and_then(|(_, id)| id.parse().ok())
+                {
+                    crate::aola_local_appearance::observe(id, "rendered_symbol", &format!("{key}/{action}"), true);
+                }
                 if let Some((key, anim_name, align_bottom, frame_idx)) =
                     crate::aola_spine::resolve_class_binding(&cls_name)
                     && let Some((resource_key, spine)) = crate::aola_spine::get_spine(&key)
+                    && (crate::aola_h5_pet::is_enabled() || resource_key.starts_with("custom:"))
                 {
                     // For timeline `petmovie`/`fightassets` SWFs (e.g., 伊撒尔 4866), each frame
                     // wraps its cropped Bitmap in a different child MovieClip; walk up ONLY while
                     // inside that `petmovie`/`fightassets` SWF so `instance_id` stays locked to
                     // the SWF's root MovieClip without ever climbing to `Stage` (preserving
                     // `BitmapMovieClip` pets like 祈 6000 at their exact container).
-                    let mut rel_mat = self.base().matrix();
-                    let mut anchor: crate::display_object::DisplayObject<'gc> = self.into();
-                    let self_url = self.movie().url().to_string();
-                    let is_asset_swf = self_url.contains("petmovie") || self_url.contains("fightassets");
-                    if is_asset_swf {
-                        while let Some(p) = anchor.parent() {
-                            if p.movie().url() != self_url {
-                                break;
-                            }
-                            if !std::ptr::eq(anchor.as_ptr(), self.as_ptr()) {
-                                rel_mat = anchor.base().matrix() * rel_mat;
-                            }
-                            anchor = p;
-                        }
-                    } else if let Some(p) = self.parent() {
-                        anchor = p;
-                    }
+                    let (anchor, rel_mat) = self.appearance_anchor();
                     let local_bounds = self.self_bounds(BoundsMode::Engine);
                     let parent_bounds = rel_mat * local_bounds;
                     let mut parent_transform = context.transform_stack.transform();
@@ -446,6 +503,23 @@ impl<'gc> TDisplayObject<'gc> for Bitmap<'gc> {
                         parent_transform.matrix *= inv;
                     }
                     let instance_id = anchor.as_ptr() as usize;
+                    let mut anim_name = anim_name;
+                    if align_bottom && resource_key.starts_with("custom:")
+                        && let Some((side, _)) = anim_name.split_once('_')
+                    {
+                        let cast_action = format!("{side}_cast");
+                        if crate::aola_local_appearance::action(&resource_key, &cast_action).is_some() {
+                            let mut node = self.parent();
+                            for _ in 0..8 {
+                                let Some(parent) = node else { break; };
+                                if parent.as_movie_clip().is_some_and(|clip| clip.aola_non_attack_skill()) {
+                                    anim_name = cast_action;
+                                    break;
+                                }
+                                node = parent.parent();
+                            }
+                        }
+                    }
                     let t_spine = std::time::Instant::now();
                     if spine.render(
                         &resource_key,
@@ -454,6 +528,7 @@ impl<'gc> TDisplayObject<'gc> for Bitmap<'gc> {
                         frame_idx,
                         parent_bounds,
                         align_bottom,
+                        context.stage.view_matrix(),
                         parent_transform,
                         context.renderer,
                         &mut context.commands,

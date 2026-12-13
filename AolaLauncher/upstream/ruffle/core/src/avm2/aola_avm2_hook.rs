@@ -5,6 +5,7 @@ use super::object::ScriptObject;
 use super::{Activation, ArrayObject, ArrayStorage, Multiname, Object, TObject, Value};
 use crate::aola_packet_tap::{self, Direction};
 use crate::context::UpdateContext;
+use crate::display_object::TDisplayObject;
 use crate::string::AvmString;
 use ruffle_wstr::WStr;
 use serde_json::{Map, Value as JsonValue, json};
@@ -35,6 +36,7 @@ fn match_method<'gc>(
 thread_local! {
     static LEGACY_ACTION_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static BAG_VISUAL: std::cell::Cell<BagVisual> = const { std::cell::Cell::new(BagVisual::None) };
+    static SKILL_VISUAL: std::cell::Cell<Option<SkillVisual>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) struct LegacyActionScope(u32);
@@ -65,15 +67,26 @@ enum BagVisual {
     TeamIcon,
 }
 
+#[derive(Clone, Copy)]
+struct SkillVisual {
+    owner: usize,
+    skill_id: u32,
+    non_attack: bool,
+}
+
 pub(crate) struct VisualMethodScope {
     _legacy: Option<LegacyActionScope>,
     old_bag: Option<BagVisual>,
+    old_skill: Option<Option<SkillVisual>>,
 }
 
 impl Drop for VisualMethodScope {
     fn drop(&mut self) {
         if let Some(previous) = self.old_bag {
             BAG_VISUAL.set(previous);
+        }
+        if let Some(previous) = self.old_skill {
+            SKILL_VISUAL.set(previous);
         }
     }
 }
@@ -86,12 +99,35 @@ fn visual_pet_id(value: Value<'_>) -> Option<u32> {
     }
 }
 
+fn visual_slot<'gc>(object: Object<'gc>, slot: &[u8]) -> Option<Value<'gc>> {
+    object.vtable().resolved_traits().iter().find_map(|(name, _, property)| {
+        match *property {
+            Property::Slot { slot_id } if name == WStr::from_units(slot) => Some(object.get_slot(slot_id)),
+            _ => None,
+        }
+    })
+}
+
+fn bind_local_bag_visual<'gc>(
+    container: Value<'gc>,
+    source: Option<u32>,
+    slot: crate::aola_local_appearance::VisualSlot,
+) {
+    let Some(clip) = container.as_object()
+        .and_then(Object::as_display_object)
+        .and_then(|object| object.as_movie_clip()) else { return; };
+    clip.set_aola_bag_visual(source.filter(|id| crate::aola_local_appearance::is_bound(*id)), slot);
+}
+
 fn modded_id(args: FunctionArgs<'_, '_>, index: usize) -> Option<(u32, i32)> {
     use crate::aola_h5_pet as visuals;
     if index >= args.len() {
         return None;
     }
     let source = visual_pet_id(args.get_at(index))?;
+    if crate::aola_local_appearance::is_bound(source) {
+        return None;
+    }
     let target = visuals::resolve_pet_mod(&source.to_string()).parse::<i32>().ok()?;
     (target > 0 && target as u32 != source).then_some((source, target))
 }
@@ -118,9 +154,21 @@ pub(crate) fn visual_method_context<'gc>(
     args: FunctionArgs<'_, 'gc>,
 ) -> (Option<(usize, Value<'gc>)>, VisualMethodScope) {
     use crate::aola_h5_pet as visuals;
-    let mut scope = VisualMethodScope { _legacy: None, old_bag: None };
-    if !visuals::is_mod_enabled() || !matches!(method.method_kind(), MethodKind::Bytecode { .. }) {
+    let mut scope = VisualMethodScope { _legacy: None, old_bag: None, old_skill: None };
+    if (!visuals::is_mod_enabled() && crate::aola_local_appearance::sample_id() == 0) || !matches!(method.method_kind(), MethodKind::Bytecode { .. }) {
         return (None, scope);
+    }
+
+    if args.len() == 7 && visuals::is_mod_enabled() && crate::aola_local_appearance::has_packs()
+        && is_visual_method(method, receiver, b"mmo.petfightnew.common", b"MCPetContainer", b"attack")
+        && let Some(owner) = receiver.as_object().and_then(Object::as_display_object)
+        && let Some(skill_id) = visual_pet_id(args.get_at(0))
+    {
+        scope.old_skill = Some(SKILL_VISUAL.replace(Some(SkillVisual {
+            owner: owner.as_ptr() as usize,
+            skill_id,
+            non_attack: false,
+        })));
     }
 
     if args.len() == 0 {
@@ -207,6 +255,165 @@ pub(crate) fn legacy_movie_strategy_type<'gc>(
     let kind = get_prop(class, "VECTORGRAPH", activation).filter(|value| matches!(value, Value::Integer(_) | Value::Number(_)))?;
     tracing::info!(target: "aola_appearance", id, "selected native vector strategy");
     Some(kind)
+}
+
+pub(crate) fn observe_visual_method<'gc>(
+    method: Method<'gc>,
+    receiver: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) {
+    use crate::aola_local_appearance::{self as sampling, VisualSlot};
+    // Both IPetIcon.getPetIcon (sort/replacement) and PetIconHandler
+    // (warehouse cards) ultimately load a PetIconContainer Sprite.
+    // Keep the id on the sprite even when a binding is added after load.
+    if args.len() <= 1
+        && is_visual_method(method, receiver, b"mmo.interfaces.pet.peticon", b"PetIconContainer", b"startLoad")
+        && let Some(icon) = receiver.as_object()
+        && visual_slot(icon, b"_iconType").and_then(visual_pet_id) == Some(3)
+        && let Some(clip) = icon.as_display_object().and_then(|d| d.as_movie_clip())
+    {
+        let id = visual_slot(icon, b"_viewId").and_then(visual_pet_id);
+        // Old icons are scaled on the parent sprite. New icons bake the
+        // requested scale into their bitmap. Both use a centered 60px mask.
+        let rate = match visual_slot(icon, b"_scaleRate") {
+            Some(Value::Number(v)) => v,
+            Some(Value::Integer(v)) => f64::from(v),
+            _ => 1.0,
+        };
+        let radius = if id.is_some_and(|id| id >= 4400) && rate.is_finite() && rate > 0.0 {
+            (600.0 * rate).round().clamp(1.0, 65535.0) as u16
+        } else { 600 };
+        clip.set_aola_bag_visual(id, VisualSlot::ListIcon(radius));
+    }
+    if sampling::has_packs() && crate::aola_h5_pet::is_mod_enabled() {
+        if args.len() == 0
+            && is_visual_method(method, receiver, b"mmo.petpackage.panel.inclusion", b"PetBigIconDetail", b"afterOtherOperate")
+            && let Some(detail) = receiver.as_object()
+            && let Some(container) = visual_slot(detail, b"_mcPetIconContainer")
+        {
+            let source = visual_slot(detail, b"curPbi")
+                .and_then(|value| value.as_object())
+                .and_then(|pbi| get_prop(pbi, "viewId", activation))
+                .and_then(visual_pet_id);
+            bind_local_bag_visual(container, source, VisualSlot::BackpackPortrait);
+        } else if BAG_VISUAL.get() == BagVisual::TeamIcon
+            && args.len() >= 2
+            && is_visual_method(method, receiver, b"mmo.play.actthings.helper", b"ActPetLoader", b"setPetViewWithCallback")
+        {
+            bind_local_bag_visual(args.get_at(0), visual_pet_id(args.get_at(1)), VisualSlot::BackpackIcon);
+        } else if args.len() == 1
+            && is_visual_method(method, receiver, b"mmo.petfightnew.common.handler", b"PetHeadIconHandler", b"setIcon")
+            && let Some(container) = receiver.as_object().and_then(|handler| visual_slot(handler, b"_container"))
+        {
+            // Bind before stock setIcon chooses between pooled, cached and newly loaded bitmaps.
+            bind_local_bag_visual(container, visual_pet_id(args.get_at(0)), VisualSlot::BattleIcon);
+        }
+    }
+    let selected = sampling::sample_id();
+    if selected == 0 || !matches!(method.method_kind(), MethodKind::Bytecode { .. }) {
+        return;
+    }
+    if let Some(object) = match_method(method, receiver, b"MCPetContainer", b"playAction")
+        && args.len() > 0
+        && let Some(action) = visual_pet_id(args.get_at(0))
+        && get_prop(object, "flaId", activation).and_then(visual_pet_id) == Some(selected)
+    {
+        sampling::observe(selected, "battle_action", &action.to_string(), false);
+    }
+    let bag = BAG_VISUAL.get();
+    let load = if bag == BagVisual::Portrait
+        && is_visual_method(method, receiver, b"mmo.play.activity.peticon", b"PetIconHandler", b"setIcon")
+    {
+        Some(("bag_portrait", 0))
+    } else if bag == BagVisual::TeamIcon
+        && is_visual_method(method, receiver, b"mmo.play.actthings.helper", b"ActPetLoader", b"setPetViewWithCallback")
+    {
+        Some(("bag_icon", 1))
+    } else if is_visual_method(method, receiver, b"mmo.petfightnew.common.handler", b"PetHeadIconHandler", b"setIcon") {
+        Some(("battle_icon", 0))
+    } else {
+        None
+    };
+    if let Some((kind, index)) = load
+        && index < args.len() && visual_pet_id(args.get_at(index)) == Some(selected)
+    {
+        sampling::observe(selected, kind, "load", false);
+    }
+}
+
+pub(crate) fn observe_visual_return<'gc>(
+    method: Method<'gc>,
+    receiver: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+    value: Value<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) {
+    // SimpleViewController updates _preSkinId from pdi.viewId even for base pets.
+    if args.len() == 0 && crate::aola_local_appearance::has_packs()
+        && (is_visual_method(method, receiver, b"mmo.petpackage.panel", b"SimpleViewController", b"refreshSkin")
+            || is_visual_method(method, receiver, b"mmo.petpackage.panel", b"SimpleViewController", b"changeBg"))
+        && let Some(controller) = receiver.as_object()
+        && let Some(panel) = visual_slot(controller, b"_bg").and_then(|v| v.as_object())
+            .and_then(Object::as_display_object).and_then(|bg| bg.parent()).and_then(|p| p.as_movie_clip())
+    {
+        let source = visual_slot(controller, b"_preSkinId").and_then(visual_pet_id);
+        panel.set_aola_bag_visual(source, crate::aola_local_appearance::VisualSlot::BackpackPanel);
+    }
+    let Some(mut skill) = SKILL_VISUAL.get() else { return; };
+    if args.len() != 1 { return; }
+
+    if visual_pet_id(args.get_at(0)) == Some(skill.skill_id)
+        && is_visual_method(method, receiver, b"mmo.play.petfight.common.config", b"SkillMap", b"getAttFrame")
+    {
+        // Read the original attribute frame before MCPetContainer remaps special skills.
+        skill.non_attack |= matches!(visual_pet_id(value), Some(5 | 6));
+        SKILL_VISUAL.set(Some(skill));
+        return;
+    }
+    if visual_pet_id(args.get_at(0)) == Some(skill.skill_id)
+        && let Some(info) = value.as_object()
+        && receiver.as_object().is_some_and(|object| {
+            let table = object.vtable();
+            table.resolved_traits().iter().any(|(name, _, property)| {
+                name == WStr::from_units(b"getSkill")
+                    && matches!(*property, Property::Method { disp_id } if table.get_method(disp_id) == Some(method))
+            })
+        })
+    {
+        let class = info.instance_class().name();
+        if class.local_name() == WStr::from_units(b"PMSkill")
+            && class.namespace().as_uri_opt().is_some_and(|uri| {
+                uri == WStr::from_units(b"mmo.interfaces.pet.pm.data.custom")
+            })
+        {
+            skill.non_attack |= get_prop(info, "attackType", activation).and_then(visual_pet_id) == Some(2);
+            SKILL_VISUAL.set(Some(skill));
+        }
+    }
+}
+
+pub(crate) fn update_skill_visual<'gc>(
+    method: Method<'gc>,
+    receiver: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) {
+    if args.len() != 1 || !crate::aola_local_appearance::has_packs()
+        || !is_visual_method(method, receiver, b"mmo.petfightnew.common", b"MCPetContainer", b"playAction")
+    {
+        return;
+    }
+    let Some(object) = receiver.as_object() else { return; };
+    let Some(owner) = object.as_display_object() else { return; };
+    let Some(clip) = visual_slot(object, b"_currentActionMovie")
+        .and_then(|value| value.as_object()).and_then(Object::as_display_object)
+        .and_then(|display| display.as_movie_clip()) else { return; };
+    let action = visual_pet_id(args.get_at(0));
+    let current = visual_slot(object, b"_currentFrame").and_then(visual_pet_id);
+    if action != current { return; }
+    let casting = matches!(action, Some(3 | 4 | 5 | 6 | 9 | 10 | 11))
+        && SKILL_VISUAL.get().is_some_and(|skill| skill.owner == owner.as_ptr() as usize && (skill.non_attack || matches!(action, Some(5 | 6))));
+    clip.set_aola_non_attack_skill(casting);
 }
 
 fn get_prop<'gc>(
@@ -523,7 +730,7 @@ pub(crate) fn on_method_enter<'gc>(
 }
 
 /// Called right after AVM2 bytecode method returns `Ok`.
-/// Tracks the authoritative `FightData` singleton lifecycle (no stray `PetBriefInfo` overwrites!).
+/// Tracks `FightData`, `SceneManager` (for World Map Teleport), and high-turn diagnostics.
 pub(crate) fn on_method_exit<'gc>(
     method: Method<'gc>,
     receiver: Value<'gc>,
@@ -536,6 +743,31 @@ pub(crate) fn on_method_exit<'gc>(
         return;
     };
     let local = obj.instance_class().name().local_name();
+    if local == WStr::from_units(b"SceneManager") {
+        if match_method(method, receiver, b"SceneManager", b"loadScene").is_some() {
+            activation.context.avm2.aola_scene_manager = Some(obj);
+            aola_packet_tap::set_scene_manager_ready(true);
+        }
+        return;
+    }
+    if local == WStr::from_units(b"PetDataService") {
+        let first_capture = activation.context.avm2.aola_pet_data_service.is_none();
+        activation.context.avm2.aola_pet_data_service = Some(obj);
+        aola_packet_tap::set_bag_service_ready(true);
+        if first_capture
+            || match_method(method, receiver, b"PetDataService", b"updataAllPet").is_some()
+            || match_method(method, receiver, b"PetDataService", b"onRspn_set_pm_battle_list").is_some()
+            || match_method(method, receiver, b"PetDataService", b"onViewAllPet").is_some()
+        {
+            aola_packet_tap::request_bag_refresh();
+        }
+        return;
+    }
+    if local == WStr::from_units(b"PetClient") {
+        activation.context.avm2.aola_pet_client = Some(obj);
+        aola_packet_tap::set_pet_client_ready(true);
+        return;
+    }
     if local == WStr::from_units(b"FightData") {
         if match_method(method, receiver, b"FightData", b"addPlayer").is_some() {
             activation.context.avm2.aola_fight_data = Some(obj);
@@ -551,7 +783,8 @@ pub(crate) fn on_method_exit<'gc>(
 
 /// Called once per frame on the AVM2 main thread after `run_all_phases_avm2`:
 /// 1. Dispatches due online packets through the live `SocketServerClient.sendXtMessage`.
-/// 2. Polls authoritative `FightData.instance` (`teammates` & `opponents`) every 200ms.
+/// 2. Dispatches pending World Map teleports through `SceneManager.loadScene(key)`.
+/// 3. Polls authoritative `FightData.instance` (`teammates` & `opponents`) every 200ms.
 pub(crate) fn tick_frame<'gc>(context: &mut UpdateContext<'gc>) {
     // 1. Live online packet dispatch
     if let Some(ssc) = context.avm2.aola_socket_server {
@@ -574,6 +807,101 @@ pub(crate) fn tick_frame<'gc>(context: &mut UpdateContext<'gc>) {
                 &mut activation,
             );
         }
+    }
+
+    // 2. World Map Teleport dispatch (`SceneManager.getInstance().loadScene(sceneKey)`)
+    if let Some(sm) = context.avm2.aola_scene_manager
+        && let Some(scene_key) = aola_packet_tap::take_pending_scene_teleport()
+    {
+        let mut activation = Activation::from_nothing(context);
+        let key_str = AvmString::new_utf8(activation.gc(), &scene_key);
+        let args = [Value::String(key_str)];
+        let mn = Multiname::new(
+            activation.avm2().find_public_namespace(),
+            AvmString::new_utf8(activation.gc(), "loadScene"),
+        );
+        let _ = Value::from(sm).call_property(
+            &mn,
+            FunctionArgs::from_slice(&args),
+            &mut activation,
+        );
+    }
+
+    // 3. Bag lineup reader (`PetDataService.getMyPets()`)
+    if let Some(pds) = context.avm2.aola_pet_data_service
+        && aola_packet_tap::take_bag_refresh_request()
+    {
+        let mut activation = Activation::from_nothing(context);
+        let mn = Multiname::new(
+            activation.avm2().find_public_namespace(),
+            AvmString::new_utf8(activation.gc(), "getMyPets"),
+        );
+        if let Ok(Value::Object(arr_obj)) =
+            Value::from(pds).call_property(&mn, FunctionArgs::empty(), &mut activation)
+        {
+            let mut pets = Vec::new();
+            let len = get_prop(arr_obj, "length", &mut activation)
+                .and_then(val_to_i64)
+                .unwrap_or(0)
+                .clamp(0, 6);
+            const IDX_KEYS: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
+            for &key in IDX_KEYS.iter().take(len as usize) {
+                let Some(Value::Object(pet_obj)) = get_prop(arr_obj, key, &mut activation) else {
+                    continue;
+                };
+                let id = get_prop(pet_obj, "id", &mut activation)
+                    .and_then(val_to_i64)
+                    .unwrap_or(0);
+                if id <= 0 {
+                    continue;
+                }
+                let race_id = get_prop(pet_obj, "raceId", &mut activation)
+                    .and_then(val_to_i64)
+                    .unwrap_or(0);
+                let level = get_prop(pet_obj, "level", &mut activation)
+                    .and_then(val_to_i64)
+                    .unwrap_or(0);
+                let name = get_prop(pet_obj, "name", &mut activation)
+                    .and_then(val_to_string)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        get_prop(pet_obj, "nickName", &mut activation)
+                            .and_then(val_to_string)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        get_prop(pet_obj, "pmName", &mut activation)
+                            .and_then(val_to_string)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| format!("亚比 #{race_id}"));
+                pets.push(aola_packet_tap::BagPetInfo {
+                    id,
+                    race_id,
+                    name,
+                    level,
+                });
+            }
+            aola_packet_tap::update_current_bag(pets);
+        }
+    }
+
+    // 4. One-click warehouse-to-bag team export (`PetClient.instance.setPmBattleList("id1#id2#...")`)
+    if let Some(pc) = context.avm2.aola_pet_client
+        && let Some(id_list) = aola_packet_tap::take_pending_battle_list()
+    {
+        let mut activation = Activation::from_nothing(context);
+        let list_str = AvmString::new_utf8(activation.gc(), &id_list);
+        let args = [Value::String(list_str)];
+        let mn = Multiname::new(
+            activation.avm2().find_public_namespace(),
+            AvmString::new_utf8(activation.gc(), "setPmBattleList"),
+        );
+        let _ = Value::from(pc).call_property(
+            &mn,
+            FunctionArgs::from_slice(&args),
+            &mut activation,
+        );
     }
 
     // 2. Authoritative live battle snapshot (throttled to every 200ms)

@@ -615,12 +615,13 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
         matrix: &Matrix,
         include_own_filters: bool,
         view_matrix: &Matrix,
+        animated_art: &mut bool,
     ) -> Rectangle<Twips> {
         let mut bounds = *matrix * self.self_bounds(BoundsMode::Engine);
 
         if let Some(child) = self.get_state_child(self.0.state.get().into()) {
             let matrix = *matrix * child.base().matrix();
-            bounds = bounds.union(&child.render_bounds_with_transform(&matrix, true, view_matrix));
+            bounds = bounds.union(&child.render_bounds_with_transform(&matrix, true, view_matrix, animated_art));
         }
 
         if include_own_filters {

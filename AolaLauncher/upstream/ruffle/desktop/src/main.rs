@@ -170,6 +170,36 @@ fn main() -> Result<(), Error> {
     #[cfg(windows)]
     let _console = windows::Console::attach();
 
+    #[cfg(windows)]
+    struct HighResTimerGuard;
+    #[cfg(windows)]
+    impl HighResTimerGuard {
+        fn enable() -> Self {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeBeginPeriod(uPeriod: u32) -> u32;
+            }
+            unsafe {
+                let _ = timeBeginPeriod(1);
+            }
+            Self
+        }
+    }
+    #[cfg(windows)]
+    impl Drop for HighResTimerGuard {
+        fn drop(&mut self) {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+    #[cfg(windows)]
+    let _high_res_timer = HighResTimerGuard::enable();
+
     let opt = Opt::parse();
 
     #[cfg(feature = "shell-completions")]
@@ -213,6 +243,14 @@ fn main() -> Result<(), Error> {
     };
 
     subscriber.init();
+    let _ = std::thread::Builder::new().name("aola-custom-appearance".into()).spawn(ruffle_core::aola_local_appearance::restore);
+    let _ = std::thread::Builder::new()
+        .name("aola-custom-appearance".into())
+        .spawn(|| {
+            // Defer custom appearance pack restore slightly so initial SWF/login I/O has priority.
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            ruffle_core::aola_local_appearance::restore();
+        });
 
     let result = App::new(preferences).and_then(|(mut app, event_loop)| {
         event_loop.run_app(&mut app).context("Event loop failure")

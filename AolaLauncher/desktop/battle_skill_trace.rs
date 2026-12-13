@@ -14,7 +14,9 @@ pub(crate) fn skip_item_movie<'gc>(
         || visuals.passive_followup
         || visuals.contract_attack
         || visuals.bg_switch
-        || visuals.skip_skill_movie)
+        || visuals.skip_skill_movie
+        || visuals.appear_movie
+        || visuals.switch_effect)
         || !activation.context.root_swf.url().starts_with("https://aola.100bt.com/play/")
         || !matches!(method.method_kind(), MethodKind::Bytecode { .. })
     {
@@ -165,13 +167,247 @@ pub(crate) fn skip_item_movie<'gc>(
             if m == "checkIsMultipleHit" {
                 return Some(Ok(Value::Bool(false)));
             }
-            if visuals.passive_followup && m == "delayDo" {
+            // Skip piling up `2 连击` / ShenYuanHuiXiang combo popups on `layerTop`.
+            if visuals.skip_skill_movie && m == "showComboMovie" {
+                return Some(Ok(Value::Undefined));
+            }
+            // Instant attack phase (`UseSkill::playFight` / `onMove` -> `onEffectStart(null)` + `onAttackEnd()`):
+            // Eliminates both `MoveUtil.move` TweenMax dash (200-400ms) and `MCPetContainer::attack()`
+            // 15-frame (~500ms) animation wait, while running every official state update in exact order.
+            if visuals.skip_skill_movie && (m == "playFight" || m == "onMove") {
+                let on_effect_start = table.resolved_traits().iter().find_map(|(n, _, p)| {
+                    if let Property::Method { disp_id } = *p
+                        && n.to_utf8_lossy() == "onEffectStart"
+                    {
+                        table.get_method(disp_id)
+                    } else {
+                        None
+                    }
+                });
+                let on_attack_end = table.resolved_traits().iter().find_map(|(n, _, p)| {
+                    if let Property::Method { disp_id } = *p
+                        && n.to_utf8_lossy() == "onAttackEnd"
+                    {
+                        table.get_method(disp_id)
+                    } else {
+                        None
+                    }
+                });
+                if let (Some(effect_m), Some(end_m)) = (on_effect_start, on_attack_end) {
+                    let null_arg = [Value::Null];
+                    tracing::info!(
+                        target: "aola_battle",
+                        "skipping UseSkill::{m} via direct onEffectStart(null) + onAttackEnd()"
+                    );
+                    if let Err(err) = super::function::exec(
+                        effect_m,
+                        super::scope::ScopeChain::new(activation.domain()),
+                        receiver,
+                        None,
+                        FunctionArgs::from_slice(&null_arg),
+                        activation,
+                        None,
+                    ) {
+                        return Some(Err(err));
+                    }
+                    return Some(
+                        super::function::exec(
+                            end_m,
+                            super::scope::ScopeChain::new(activation.domain()),
+                            receiver,
+                            None,
+                            FunctionArgs::empty(),
+                            activation,
+                            None,
+                        )
+                        .map(|_| Value::Undefined),
+                    );
+                }
+            }
+            if (visuals.skip_skill_movie || visuals.passive_followup) && m == "delayDo" {
                 let values = args.to_slice();
-                if matches!(values.first(), Some(Value::Integer(15))) {
+                // Line 581 of `UseSkill.as`: orphan `delayDo(15, setDefendView)` after Qi followup.
+                if visuals.passive_followup && matches!(values.first(), Some(Value::Integer(15))) {
                     return Some(Ok(Value::Undefined));
+                }
+                // Line 1040 of `UseSkill.as`: `this.delayDo(18, this.playFight)` — 18-frame (0.6s)
+                // frozen pause before every skill execution! Invoke `this.playFight()` immediately.
+                if visuals.skip_skill_movie
+                    && values.len() == 2
+                    && matches!(values.first(), Some(Value::Integer(18)))
+                    && let Value::Object(cb_obj) = values[1]
+                    && cb_obj.as_function_object().is_some()
+                {
+                    tracing::info!(
+                        target: "aola_battle",
+                        "skipping UseSkill::delayDo(18, playFight) for instant turn flow"
+                    );
+                    return Some(
+                        values[1]
+                            .call(activation, Value::Null, FunctionArgs::empty())
+                            .map(|_| Value::Undefined),
+                    );
                 }
             }
             break;
+        }
+    }
+
+    // 6. Instant pet switch for ALL eras (`SwitchPm::showSwitchMc(locaId:int)` -> direct
+    //    `this.onSwitchEnd(locaId)`). Verified from `SwitchPm.as`: `onSwitchEnd` takes the exact
+    //    `locaId:int` argument passed into `showSwitchMc`.
+    if visuals.switch_effect
+        && local == "SwitchPm"
+        && pkg == "mmo.petfightnew.common.fightcontroller"
+    {
+        let table = object.vtable();
+        let is_show_switch = table.resolved_traits().iter().any(|(name, _, property)| {
+            matches!(*property, Property::Method { disp_id } if
+                name.to_utf8_lossy() == "showSwitchMc" && table.get_method(disp_id) == Some(method))
+        });
+        if is_show_switch {
+            let values = args.to_slice();
+            if let Some(&loca_id) = values.first() {
+                let on_end = table.resolved_traits().iter().find_map(|(name, _, property)| {
+                    if let Property::Method { disp_id } = *property
+                        && name.to_utf8_lossy() == "onSwitchEnd"
+                    {
+                        table.get_method(disp_id)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cb_method) = on_end {
+                    let fwd = [loca_id];
+                    tracing::info!(
+                        target: "aola_battle",
+                        "skipping SwitchPm::showSwitchMc via direct onSwitchEnd(locaId)"
+                    );
+                    return Some(
+                        super::function::exec(
+                            cb_method,
+                            super::scope::ScopeChain::new(activation.domain()),
+                            receiver,
+                            None,
+                            FunctionArgs::from_slice(&fwd),
+                            activation,
+                            None,
+                        )
+                        .map(|_| Value::Undefined),
+                    );
+                }
+            }
+        }
+    }
+
+    // 7. Instant appear for ALL eras (`ChangePetView.as` lines 144-184):
+    //    AoYi (`getAoYiMovie`), Bargain (`getBargainMovie`), Degenerator (`showDegeneratorMovie`),
+    //    Xinghui Juexing (`showXinghuiJuexingBigMovie`), Old-era (`showTalkMovie`), etc.
+    //    All jump directly to `this.onTalkMoviePlayed()` (0 required args, verified from `ChangePetView.as`).
+    if visuals.appear_movie
+        && local == "ChangePetView"
+        && pkg == "mmo.petfightnew.common.fightcontroller"
+    {
+        let table = object.vtable();
+        let is_appear_movie_method = table.resolved_traits().iter().any(|(name, _, property)| {
+            if let Property::Method { disp_id } = *property
+                && table.get_method(disp_id) == Some(method)
+            {
+                matches!(
+                    name.to_utf8_lossy().as_ref(),
+                    "getAoYiMovie"
+                        | "getBargainMovie"
+                        | "showDegeneratorMovie"
+                        | "showXinghuiJuexingBigMovie"
+                        | "showTalkMovie"
+                        | "showXinghuiMovie"
+                        | "showGQMovie"
+                )
+            } else {
+                false
+            }
+        });
+        if is_appear_movie_method {
+            let has_cb = table.resolved_traits().iter().find_map(|(name, _, property)| {
+                if let Property::Method { disp_id } = *property
+                    && name.to_utf8_lossy() == "onTalkMoviePlayed"
+                {
+                    table.get_method(disp_id)
+                } else {
+                    None
+                }
+            });
+            if let Some(cb_method) = has_cb {
+                tracing::info!(
+                    target: "aola_battle",
+                    "skipping ChangePetView appear movie via direct onTalkMoviePlayed()"
+                );
+                return Some(
+                    super::function::exec(
+                        cb_method,
+                        super::scope::ScopeChain::new(activation.domain()),
+                        receiver,
+                        None,
+                        FunctionArgs::empty(),
+                        activation,
+                        None,
+                    )
+                    .map(|_| Value::Undefined),
+                );
+            }
+        }
+    }
+
+    // 8. Instant appear for ALL eras (`MCPetContainer::showAppearEffect()` -> direct
+    //    `this.dispatchGotPet(this._loacId)`). Verified from `MCPetContainer.as` lines 151, 551-558,
+    //    664-669: identical to the official `if (!this.isShowAppearEffect)` instant branch!
+    if visuals.appear_movie
+        && local == "MCPetContainer"
+        && pkg == "mmo.petfightnew.common"
+    {
+        let table = object.vtable();
+        let is_show_appear = table.resolved_traits().iter().any(|(name, _, property)| {
+            matches!(*property, Property::Method { disp_id } if
+                name.to_utf8_lossy() == "showAppearEffect" && table.get_method(disp_id) == Some(method))
+        });
+        if is_show_appear {
+            let loca_val = table.resolved_traits().iter().find_map(|(name, _, property)| {
+                if let Property::Slot { slot_id } = *property
+                    && name.to_utf8_lossy() == "_loacId"
+                {
+                    Some(object.get_slot(slot_id))
+                } else {
+                    None
+                }
+            });
+            let dispatch_method = table.resolved_traits().iter().find_map(|(name, _, property)| {
+                if let Property::Method { disp_id } = *property
+                    && name.to_utf8_lossy() == "dispatchGotPet"
+                {
+                    table.get_method(disp_id)
+                } else {
+                    None
+                }
+            });
+            if let (Some(loca_id), Some(cb_method)) = (loca_val, dispatch_method) {
+                let fwd = [loca_id];
+                tracing::info!(
+                    target: "aola_battle",
+                    "skipping MCPetContainer::showAppearEffect via direct dispatchGotPet(_loacId)"
+                );
+                return Some(
+                    super::function::exec(
+                        cb_method,
+                        super::scope::ScopeChain::new(activation.domain()),
+                        receiver,
+                        None,
+                        FunctionArgs::from_slice(&fwd),
+                        activation,
+                        None,
+                    )
+                    .map(|_| Value::Undefined),
+                );
+            }
         }
     }
 
@@ -184,24 +420,65 @@ pub(crate) fn skill_movie_option<'gc>(
     value: Value<'gc>,
     origin: &str,
 ) -> Value<'gc> {
-    if !matches!(value, Value::Bool(false))
-        || name != crate::string::WStr::from_units(b"isDebugSkipFightMv")
-        || !origin.starts_with("https://aola.100bt.com/play/")
-    {
+    if !origin.starts_with("https://aola.100bt.com/play/") {
         return value;
     }
     let Some(class) = method.bound_class() else {
         return value;
     };
     let class_name = class.name();
+    let Some(pkg_uri) = class_name.namespace().as_uri_opt() else {
+        return value;
+    };
+    let pkg = pkg_uri.to_utf8_lossy();
+    let visuals = crate::battle_visuals::options();
+
+    // `MCPetContainer.as` line 551:
+    //   `if (this.isShowAppearEffect) { this.showAppearEffect(); } else { this.dispatchGotPet(this.locaId); }`
+    // Returning `false` takes the game's own official instant-appear branch for EVERY pet
+    // across ALL eras (classic, super, legend, yiciyuan, xinghui, degenerator, gq, summons).
+    if visuals.appear_movie
+        && matches!(value, Value::Bool(true))
+        && name == crate::string::WStr::from_units(b"isShowAppearEffect")
+        && class_name.local_name().to_utf8_lossy() == "MCPetContainer"
+        && pkg == "mmo.petfightnew.common"
+    {
+        tracing::info!(
+            target: "aola_battle",
+            "MCPetContainer::isShowAppearEffect -> false (instant all-era appear)"
+        );
+        return Value::Bool(false);
+    }
+
+    if !matches!(value, Value::Bool(false)) {
+        return value;
+    }
+    let is_skip_flag = name == crate::string::WStr::from_units(b"isDebugSkipFightMv");
+    let is_low_quality = name == crate::string::WStr::from_units(b"isLowQuality");
+    if !is_skip_flag && !is_low_quality {
+        return value;
+    }
+
+    // Activate the game's own built-in `FightData.instance.isLowQuality` instant-skip
+    // branches inside battle controllers (`ChangePetView`, `SwitchPm`, `SummonPetProcessor`,
+    // `UseSkill`, `StartMovie`) so pet switches and new-unit appearances are 100% instant
+    // (0 SWF load, 0 frame wait) without lowering visual quality anywhere else!
+    if is_low_quality {
+        let wants_instant = visuals.appear_movie || visuals.switch_effect || visuals.opening;
+        if wants_instant
+            && (pkg == "mmo.petfightnew.common.fightcontroller"
+                || pkg == "mmo.petfightnew.common.startmovie")
+        {
+            return Value::Bool(true);
+        }
+        return value;
+    }
+
     if class_name.local_name().to_utf8_lossy() != "UseSkill"
-        || !class_name.namespace().as_uri_opt().is_some_and(|package| {
-            package.to_utf8_lossy() == "mmo.petfightnew.common.fightcontroller"
-        })
+        || pkg != "mmo.petfightnew.common.fightcontroller"
     {
         return value;
     }
-    let visuals = crate::battle_visuals::options();
     let table = class.vtable();
     let is_skip_target = table.resolved_traits().iter().any(|(name, _, property)| {
         if let Property::Method { disp_id } = *property
@@ -224,7 +501,8 @@ pub(crate) fn skill_movie_option<'gc>(
 }
 
 pub(crate) fn trace_skill_method<'gc>(method: Method<'gc>, receiver: Value<'gc>, origin: &str) {
-    if !crate::battle_visuals::probe_active()
+    let probe = crate::battle_visuals::probe_active();
+    if (!probe && crate::aola_local_appearance::sample_id() == 0)
         || !origin.starts_with("https://aola.100bt.com/play/")
         || !matches!(method.method_kind(), MethodKind::Bytecode { .. })
     {
@@ -242,11 +520,11 @@ pub(crate) fn trace_skill_method<'gc>(method: Method<'gc>, receiver: Value<'gc>,
     let vtable = object.vtable();
 
     // Probe-only discovery of battle controllers (Qi, Contract, Background, BitmapMovieClip).
-    if pkg_str.starts_with("mmo.gqpet.")
+    if probe && (pkg_str.starts_with("mmo.gqpet.")
         || pkg_str.starts_with("mmo.petfightnew.common.fightcontroller")
         || pkg_str.starts_with("mmo.petfightnew.common.background")
         || pkg_str == "mmo.petfight"
-        || (pkg_str == "mmo.common.bitmapmovie" && local_str == "BitmapMovieClip")
+        || (pkg_str == "mmo.common.bitmapmovie" && local_str == "BitmapMovieClip"))
     {
         thread_local! {
             static SEEN_CALLS: std::cell::RefCell<std::collections::HashSet<(String, String)>> =
@@ -313,6 +591,8 @@ pub(crate) fn trace_skill_method<'gc>(method: Method<'gc>, receiver: Value<'gc>,
             && vtable.get_method(disp_id) == Some(method)
         {
             let name = name.to_utf8_lossy();
+            crate::aola_local_appearance::phase_event("battle_flow", &format!("{local_str}::{name}"));
+            if !probe { break; }
             match name.as_ref() {
                 "handleUseSkill" => crate::battle_visuals::mark_phase("skill"),
                 "useItem" => crate::battle_visuals::mark_phase("item"),

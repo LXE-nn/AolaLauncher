@@ -127,9 +127,7 @@ impl RuffleGui {
         }
 
         crate::insight_panel::show(egui_ctx);
-        if ruffle_core::aola_h5_pet::is_mod_enabled() {
-            crate::aola_mod_ui::show(egui_ctx);
-        }
+
         crate::insight_panel::show(egui_ctx);
         self.dialogs.show(&locale, egui_ctx, player.as_deref_mut());
 

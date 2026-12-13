@@ -10,12 +10,14 @@ const PLUGIN_WARN_BUDGET_MS: u128 = 50;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
     BattleReadOnly,
+    AssetTraceReadOnly,
 }
 
 impl Permission {
     pub fn label(self) -> &'static str {
         match self {
             Self::BattleReadOnly => "只读对战快照",
+            Self::AssetTraceReadOnly => "只读素材与动画记录",
         }
     }
 }
@@ -36,6 +38,7 @@ pub trait AolaPlugin {
     fn on_battle_reset(&mut self);
     fn panel_tab_label(&self) -> Option<String>;
     fn render_panel(&mut self, ui: &mut egui::Ui);
+    fn stop_background(&mut self) {}
     fn source_path(&self) -> Option<&Path> {
         None
     }
@@ -66,6 +69,8 @@ impl Default for PluginHost {
             Box::new(AppearanceModPlugin),
             ruffle_core::aola_h5_pet::is_mod_enabled(),
         );
+        host.register(Box::new(WorldMapPlugin::default()), true);
+        host.register(Box::new(TeamPresetPlugin::default()), true);
         host
     }
 }
@@ -110,6 +115,437 @@ impl AolaPlugin for AppearanceModPlugin {
     }
 }
 
+#[derive(Default)]
+struct WorldMapPlugin {
+    search: String,
+    custom_key: String,
+    status: String,
+    /// 0 = all, 1 = hidden/delisted (`cansearch="false"`), 2 = searchable current maps
+    filter: u8,
+}
+
+impl AolaPlugin for WorldMapPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "xingqi.world_map".to_string(),
+            name: "全地图传送".to_string(),
+            version: "1.1.0".to_string(),
+            api_version: PLUGIN_API_VERSION,
+            description: "自动解析官方 config.xml 收录 2000+ 历史及当前场景，支持搜索与自定义 key 直达。".to_string(),
+            permissions: vec![Permission::BattleReadOnly],
+        }
+    }
+
+    fn on_battle_snapshot(&mut self, _units: &Value) {}
+    fn on_battle_reset(&mut self) {}
+
+    fn panel_tab_label(&self) -> Option<String> {
+        Some("全地图传送".to_string())
+    }
+
+    fn render_panel(&mut self, ui: &mut egui::Ui) {
+        let ready = ruffle_core::aola_packet_tap::is_scene_manager_ready();
+        let scenes = ruffle_core::aola_packet_tap::list_known_scenes();
+        let total_count = scenes.len();
+        let hidden_count = scenes.iter().filter(|s| s.hidden).count();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("全地图传送");
+            if ready {
+                ui.colored_label(egui::Color32::from_rgb(110, 224, 150), "● 场景引擎已就绪");
+            } else {
+                ui.weak("○ 请先登录进入游戏主场景");
+            }
+            ui.weak(format!("· 共 {total_count} 张官方地图（隐藏/老图 {hidden_count} 张）"));
+        });
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("直达场景 Key：");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.custom_key)
+                    .desired_width(180.0)
+                    .hint_text("如 aolatree / happyark"),
+            );
+            if ui
+                .add_enabled(
+                    ready && !self.custom_key.trim().is_empty(),
+                    egui::Button::new("立即传送"),
+                )
+                .clicked()
+            {
+                let key = self.custom_key.trim().to_string();
+                ruffle_core::aola_packet_tap::record_known_scene(&key, "");
+                ruffle_core::aola_packet_tap::queue_scene_teleport(key.clone());
+                self.status = format!("已请求传送至：{key}");
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("搜索地图：");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(200.0)
+                    .hint_text("输入中文地图名或场景 key"),
+            );
+            ui.selectable_value(&mut self.filter, 0, "全部");
+            ui.selectable_value(&mut self.filter, 1, "隐藏/老图");
+            ui.selectable_value(&mut self.filter, 2, "现行地图");
+        });
+        if !self.status.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(egui::Color32::from_rgb(130, 210, 255), &self.status);
+        }
+        ui.add_space(6.0);
+        ui.separator();
+
+        let q = self.search.trim().to_ascii_lowercase();
+        let filtered: Vec<_> = scenes
+            .into_iter()
+            .filter(|s| match self.filter {
+                1 => s.hidden,
+                2 => !s.hidden,
+                _ => true,
+            })
+            .filter(|s| {
+                q.is_empty()
+                    || s.key.to_ascii_lowercase().contains(&q)
+                    || s.label.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
+        ui.weak(format!("匹配结果：{} 张", filtered.len()));
+        ui.add_space(4.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("world-map-scene-list")
+            .max_height(360.0)
+            .show_rows(ui, 26.0, filtered.len(), |ui, row_range| {
+                for entry in &filtered[row_range] {
+                    ui.horizontal(|ui| {
+                        let title = if entry.label.is_empty() {
+                            entry.key.clone()
+                        } else {
+                            format!("{}  ({})", entry.label, entry.key)
+                        };
+                        if entry.hidden {
+                            ui.colored_label(egui::Color32::from_rgb(245, 200, 120), "[老图]");
+                        }
+                        ui.label(&title);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(ready, egui::Button::new("传送"))
+                                .clicked()
+                            {
+                                ruffle_core::aola_packet_tap::queue_scene_teleport(
+                                    entry.key.clone(),
+                                );
+                                self.status = format!("已请求传送至：{title}");
+                            }
+                        });
+                    });
+                }
+            });
+    }
+}
+
+#[derive(Default)]
+struct TeamPresetPlugin {
+    loaded: bool,
+    presets: Vec<ruffle_core::aola_packet_tap::TeamPreset>,
+    new_name: String,
+    new_note: String,
+    search: String,
+    editing_idx: Option<usize>,
+    edit_name: String,
+    edit_note: String,
+    status: String,
+}
+
+impl TeamPresetPlugin {
+    fn ensure_loaded(&mut self) {
+        if !self.loaded {
+            self.loaded = true;
+            self.presets = ruffle_core::aola_packet_tap::load_team_presets();
+        }
+    }
+
+    fn persist(&mut self, ok_msg: String) {
+        match ruffle_core::aola_packet_tap::save_team_presets(&self.presets) {
+            Ok(()) => self.status = ok_msg,
+            Err(err) => self.status = format!("保存失败：{err}"),
+        }
+    }
+}
+
+impl AolaPlugin for TeamPresetPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "xingqi.team_presets".to_string(),
+            name: "阵容预设".to_string(),
+            version: "1.0.0".to_string(),
+            api_version: PLUGIN_API_VERSION,
+            description: "记录当前背包亚比阵容与备注，随时一键从仓库导出恢复阵容与首发顺序。".to_string(),
+            permissions: vec![Permission::BattleReadOnly],
+        }
+    }
+
+    fn on_battle_snapshot(&mut self, _units: &Value) {}
+    fn on_battle_reset(&mut self) {}
+
+    fn panel_tab_label(&self) -> Option<String> {
+        Some("阵容预设".to_string())
+    }
+
+    fn render_panel(&mut self, ui: &mut egui::Ui) {
+        self.ensure_loaded();
+        let bag_ready = ruffle_core::aola_packet_tap::is_bag_service_ready();
+        let client_ready = ruffle_core::aola_packet_tap::is_pet_client_ready();
+        let can_export = bag_ready && client_ready;
+        let bag = ruffle_core::aola_packet_tap::current_bag();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("阵容预设");
+            if can_export {
+                ui.colored_label(egui::Color32::from_rgb(110, 224, 150), "● 背包/仓库已就绪");
+            } else if bag_ready {
+                ui.colored_label(egui::Color32::from_rgb(245, 200, 120), "● 背包已读取（等待仓库指令就绪）");
+            } else {
+                ui.weak("○ 请先登录进入游戏");
+            }
+            if ui
+                .add_enabled(bag_ready, egui::Button::new("刷新当前背包"))
+                .clicked()
+            {
+                ruffle_core::aola_packet_tap::request_bag_refresh();
+                self.status = "已请求刷新当前背包亚比".to_string();
+            }
+        });
+        ui.add_space(6.0);
+
+        // Current bag preview
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgba_unmultiplied(24, 34, 52, 130))
+            .corner_radius(egui::CornerRadius::same(8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("当前背包（{} / 6）：", bag.len()));
+                    if bag.is_empty() {
+                        ui.weak("暂无数据（点击“刷新当前背包”或打开一次背包）");
+                    } else {
+                        for (i, pet) in bag.iter().enumerate() {
+                            let prefix = if i == 0 { "★首发" } else { "#" };
+                            let tag = if i == 0 {
+                                format!("{prefix} {} Lv.{}", pet.name, pet.level)
+                            } else {
+                                format!("{}{} {} Lv.{}", prefix, i + 1, pet.name, pet.level)
+                            };
+                            ui.label(tag);
+                            if i + 1 < bag.len() {
+                                ui.weak("·");
+                            }
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("阵容名：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_name)
+                            .desired_width(130.0),
+                    );
+                    ui.label("备注：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_note)
+                            .desired_width(190.0),
+                    );
+                    if ui
+                        .add_enabled(!bag.is_empty(), egui::Button::new("保存当前阵容"))
+                        .clicked()
+                    {
+                        let name = if self.new_name.trim().is_empty() {
+                            format!("阵容 {}", self.presets.len() + 1)
+                        } else {
+                            self.new_name.trim().to_string()
+                        };
+                        let note = self.new_note.trim().to_string();
+                        self.presets.push(ruffle_core::aola_packet_tap::TeamPreset {
+                            name: name.clone(),
+                            note,
+                            pets: bag.clone(),
+                        });
+                        self.new_name.clear();
+                        self.new_note.clear();
+                        self.persist(format!("已保存阵容：{name}"));
+                    }
+                });
+            });
+
+        if !self.status.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(egui::Color32::from_rgb(130, 210, 255), &self.status);
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("筛选已保存阵容：");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(210.0),
+            );
+            ui.weak(format!("共 {} 套", self.presets.len()));
+        });
+        ui.add_space(4.0);
+        ui.separator();
+
+        let q = self.search.trim().to_ascii_lowercase();
+        let mut delete_idx: Option<usize> = None;
+        let mut overwrite_idx: Option<usize> = None;
+        let mut save_edit: Option<usize> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("team-presets-list")
+            .max_height(320.0)
+            .show(ui, |ui| {
+                if self.presets.is_empty() {
+                    ui.add_space(12.0);
+                    ui.weak("还没有保存任何阵容，点击上方“保存当前阵容”即可记录当前背包。");
+                    return;
+                }
+                for idx in 0..self.presets.len() {
+                    let preset = &self.presets[idx];
+                    if !q.is_empty() {
+                        let matched = preset.name.to_ascii_lowercase().contains(&q)
+                            || preset.note.to_ascii_lowercase().contains(&q)
+                            || preset
+                                .pets
+                                .iter()
+                                .any(|p| p.name.to_ascii_lowercase().contains(&q));
+                        if !matched {
+                            continue;
+                        }
+                    }
+
+                    let preset_name = preset.name.clone();
+                    let preset_note = preset.note.clone();
+                    let preset_pets = preset.pets.clone();
+                    let is_editing = self.editing_idx == Some(idx);
+
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgba_unmultiplied(20, 28, 44, 140))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .show(ui, |ui| {
+                            if is_editing {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("名称：");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.edit_name)
+                                            .desired_width(130.0),
+                                    );
+                                    ui.label("备注：");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.edit_note)
+                                            .desired_width(190.0),
+                                    );
+                                    if ui.button("确认").clicked() {
+                                        save_edit = Some(idx);
+                                    }
+                                    if ui.button("取消").clicked() {
+                                        self.editing_idx = None;
+                                    }
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&preset_name);
+                                    if !preset_note.is_empty() {
+                                        ui.weak(format!("· {preset_note}"));
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("删除").clicked() {
+                                                delete_idx = Some(idx);
+                                            }
+                                            if ui.button("改备注").clicked() {
+                                                self.editing_idx = Some(idx);
+                                                self.edit_name = preset_name.clone();
+                                                self.edit_note = preset_note.clone();
+                                            }
+                                            if ui
+                                                .add_enabled(!bag.is_empty(), egui::Button::new("覆盖"))
+                                                .on_hover_text("用当前背包替换此预设的亚比列表")
+                                                .clicked()
+                                            {
+                                                overwrite_idx = Some(idx);
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    can_export && !preset_pets.is_empty(),
+                                                    egui::Button::new("一键从仓库导出"),
+                                                )
+                                                .clicked()
+                                            {
+                                                let ids: Vec<i64> =
+                                                    preset_pets.iter().map(|p| p.id).collect();
+                                                if ruffle_core::aola_packet_tap::queue_apply_battle_list(&ids) {
+                                                    self.status = format!(
+                                                        "已发送阵容切换请求：{preset_name}（{} 只）",
+                                                        ids.len()
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, pet) in preset_pets.iter().enumerate() {
+                                    let label = if i == 0 {
+                                        format!("★{} Lv.{}", pet.name, pet.level)
+                                    } else {
+                                        format!("#{} {} Lv.{}", i + 1, pet.name, pet.level)
+                                    };
+                                    ui.weak(label);
+                                    if i + 1 < preset_pets.len() {
+                                        ui.weak("·");
+                                    }
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+
+        if let Some(idx) = save_edit
+            && let Some(p) = self.presets.get_mut(idx)
+        {
+            if !self.edit_name.trim().is_empty() {
+                p.name = self.edit_name.trim().to_string();
+            }
+            p.note = self.edit_note.trim().to_string();
+            let updated_name = p.name.clone();
+            self.editing_idx = None;
+            self.persist(format!("已更新备注：{updated_name}"));
+        } else if let Some(idx) = overwrite_idx
+            && let Some(p) = self.presets.get_mut(idx)
+        {
+            p.pets = bag;
+            let updated_name = p.name.clone();
+            self.persist(format!("已用当前背包覆盖：{updated_name}"));
+        } else if let Some(idx) = delete_idx
+            && idx < self.presets.len()
+        {
+            let removed = self.presets.remove(idx);
+            if self.editing_idx == Some(idx) {
+                self.editing_idx = None;
+            }
+            self.persist(format!("已删除阵容：{}", removed.name));
+        }
+    }
+}
+
 pub fn plugins_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|root| PathBuf::from(root).join("AolaLauncherDev/Plugins"))
@@ -122,6 +558,7 @@ struct ExternalPlugin {
     notes: String,
     source_path: PathBuf,
     last_units_count: usize,
+    asset_sampler: Option<AssetSampler>,
 }
 
 impl ExternalPlugin {
@@ -159,20 +596,31 @@ impl ExternalPlugin {
             .map(str::to_string);
         let notes = json["notes"].as_str().unwrap_or("").trim().to_string();
 
+        let sample = json["kind"].as_str() == Some("appearanceSampler");
+        if sample && json["apiVersion"].as_u64() != Some(2) {
+            return Err("素材采样插件需要 apiVersion 2".into());
+        }
+        if id == "xingqi.appearance_mod"
+            || id == "xingqi.world_map"
+            || id == "xingqi.team_presets"
+        {
+            return Err("该编号留给星启内置插件".into());
+        }
         Ok(Self {
             manifest: PluginManifest {
                 id,
                 name,
                 version,
-                api_version: PLUGIN_API_VERSION,
+                api_version: if sample { 2 } else { PLUGIN_API_VERSION },
                 description,
-                permissions: vec![Permission::BattleReadOnly],
+                permissions: vec![if sample { Permission::AssetTraceReadOnly } else { Permission::BattleReadOnly }],
             },
             author,
             tab_label,
             notes,
             source_path: path.to_path_buf(),
             last_units_count: 0,
+            asset_sampler: sample.then(AssetSampler::default),
         })
     }
 }
@@ -191,11 +639,21 @@ impl AolaPlugin for ExternalPlugin {
     }
 
     fn panel_tab_label(&self) -> Option<String> {
-        self.tab_label.clone()
+        self.tab_label.clone().or_else(|| self.asset_sampler.as_ref().map(|_| "素材采样".into()))
+    }
+
+    fn stop_background(&mut self) {
+        if let Some(sampler) = &mut self.asset_sampler {
+            sampler.stop(&self.manifest.id);
+        }
     }
 
     fn render_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading(&self.manifest.name);
+        if let Some(sampler) = &mut self.asset_sampler {
+            sampler.show(ui, &self.manifest.id);
+            return;
+        }
         if !self.author.is_empty() {
             ui.weak(format!("v{} · {}", self.manifest.version, self.author));
         } else {
@@ -215,6 +673,69 @@ impl AolaPlugin for ExternalPlugin {
 
     fn source_path(&self) -> Option<&Path> {
         Some(&self.source_path)
+    }
+}
+
+impl Drop for ExternalPlugin {
+    fn drop(&mut self) {
+        self.stop_background();
+    }
+}
+
+#[derive(Default)]
+struct AssetSampler {
+    source: String,
+    report: Option<Value>,
+    status: String,
+}
+
+impl AssetSampler {
+    fn stop(&mut self, owner: &str) {
+        if let Some(report) = ruffle_core::aola_local_appearance::finish(owner) {
+            self.status = format!("已记录 {} 项", report["events"].as_array().map_or(0, Vec::len));
+            self.report = Some(report);
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, owner: &str) {
+        use ruffle_core::aola_local_appearance as trace;
+        let running = trace::is_recording(owner);
+        ui.horizontal(|ui| {
+            ui.label("采样亚比编号");
+            ui.add_enabled(!running, egui::TextEdit::singleline(&mut self.source).desired_width(100.0));
+            if running {
+                if ui.button("停止采样").clicked() { self.stop(owner); }
+            } else if ui.button("开始采样").clicked() {
+                if let Ok(id) = self.source.trim().parse()
+                    && trace::start(owner.to_owned(), id)
+                {
+                    self.report = None;
+                    self.status = "正在采样".into();
+                } else {
+                    self.status = "请输入有效编号，或先停止另一个采样任务。".into();
+                }
+            }
+        });
+        if running {
+            ui.horizontal_wrapped(|ui| {
+                for stage in ["背包", "进战与待机", "攻击技能", "非攻击技能", "受击", "换下与换回"] {
+                    if ui.button(stage).clicked() { trace::mark(owner, stage); }
+                }
+            });
+        }
+        if let Some(report) = &self.report
+            && ui.button("导出素材清单").clicked()
+            && let Some(path) = rfd::FileDialog::new().add_filter("素材清单", &["json"])
+                .set_file_name("appearance-capture.json").save_file()
+        {
+            self.status = match serde_json::to_vec_pretty(report)
+                .map_err(std::io::Error::other).and_then(|bytes| std::fs::write(path, bytes))
+            {
+                Ok(()) => "已导出素材清单".into(),
+                Err(error) => format!("导出失败：{error}"),
+            };
+        }
+        ui.label(&self.status);
     }
 }
 
@@ -368,6 +889,7 @@ impl PluginHost {
         {
             slot.enabled = enabled;
             if !enabled {
+                slot.plugin.stop_background();
                 let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                     slot.plugin.on_battle_reset();
                 }));
@@ -445,6 +967,7 @@ impl PluginHost {
                                 }
                             }
                             if !enabled {
+                                slot.plugin.stop_background();
                                 let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                                     slot.plugin.on_battle_reset();
                                 }));
@@ -464,12 +987,16 @@ impl PluginHost {
             ui.add_space(8.0);
         }
 
-        if let Some((id, path)) = remove_id {
-            self.slots.retain(|s| s.plugin.manifest().id != id);
-            if let Some(p) = path {
-                let _ = std::fs::remove_file(p);
+        if let Some((id, Some(path))) = remove_id {
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    self.status = format!("移除失败：{error}");
+                }
+                _ => {
+                    self.slots.retain(|s| s.plugin.manifest().id != id);
+                    self.status = format!("已移除插件：{id}");
+                }
             }
-            self.status = format!("已移除插件：{id}");
         }
     }
 }
@@ -543,6 +1070,20 @@ mod tests {
             Some("故障页".to_string())
         }
         fn render_panel(&mut self, _ui: &mut egui::Ui) {}
+    }
+
+    #[test]
+    fn appearance_sampler_manifest_subscribes_and_stops() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/appearance-sampler.json");
+        let mut plugin = ExternalPlugin::load_from_file(&path).unwrap();
+        let manifest = plugin.manifest();
+        assert_eq!(manifest.api_version, 2);
+        assert_eq!(manifest.permissions, vec![Permission::AssetTraceReadOnly]);
+        assert!(ruffle_core::aola_local_appearance::start(manifest.id.clone(), 4400));
+        ruffle_core::aola_local_appearance::observe(4400, "battle_action", "1", false);
+        plugin.stop_background();
+        assert!(!ruffle_core::aola_local_appearance::is_recording(&manifest.id));
+        assert_eq!(plugin.asset_sampler.as_ref().unwrap().report.as_ref().unwrap()["events"].as_array().unwrap().len(), 1);
     }
 
     #[test]

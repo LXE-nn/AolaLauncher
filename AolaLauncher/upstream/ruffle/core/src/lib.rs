@@ -10,7 +10,9 @@ mod display_object;
 mod aola_display_cache;
 pub mod aola_h5_pet;
 pub mod aola_spine;
+pub mod aola_local_appearance;
 pub mod aola_packet_tap;
+pub mod aola_battle_bg;
 pub use display_object::{StageAlign, StageDisplayState, StageScaleMode};
 
 #[macro_use]

@@ -1086,10 +1086,12 @@ pub fn render_base<'gc>(
     let cache_info = if context.use_bitmap_cache && this.is_bitmap_cached() {
         let mut cache_info: Option<DrawCacheInfo> = None;
         let base_transform = context.transform_stack.transform();
+        let mut animated_art = false;
         let bounds: Rectangle<Twips> = this.render_bounds_with_transform(
             &base_transform.matrix,
             false, // we want to do the filter growth for this object ourselves, to know the offsets
             &context.stage.view_matrix(),
+            &mut animated_art,
         );
         let name = this.name();
         let mut filters: Vec<Filter> = this.filters().to_owned();
@@ -1132,13 +1134,13 @@ pub fn render_base<'gc>(
                 let bypass_animating_cab = filters.is_empty()
                     && this.maskee().is_none()
                     && this.masker().is_none()
-                    && cache.dirty_streak >= 1;
+                    && cache.dirty_streak >= 6;
                 if bypass_animating_cab {
                     cache.record_transform(&base_transform.matrix, width, height);
                     cache.clear();
                     cache_info = None;
                 } else {
-                    let dirty = cache.is_dirty(&base_transform.matrix, width, height);
+                    let dirty = animated_art || cache.is_dirty(&base_transform.matrix, width, height);
                     if tracing::enabled!(target: "aola_memory", tracing::Level::INFO) {
                         #[derive(Default)]
                         struct CabProfile {
@@ -1353,7 +1355,7 @@ pub fn render_base<'gc>(
                         tz: cache_info.base_transform.tz,
                     },
                     false,
-                    PixelSnapping::Always, // cacheAsBitmap is already 1:1 screen-pixel aligned
+                    PixelSnapping::Never,
                     region,
                 )
             },
@@ -1367,6 +1369,7 @@ pub fn render_base<'gc>(
                 &context.transform_stack.transform().matrix,
                 true,
                 &context.stage.view_matrix(),
+                &mut false,
             );
             context
                 .commands
@@ -1674,14 +1677,23 @@ pub trait TDisplayObject<'gc>:
         matrix: &Matrix,
         include_own_filters: bool,
         view_matrix: &Matrix,
+        animated_art: &mut bool,
     ) -> Rectangle<Twips> {
         let mut bounds = *matrix * self.self_bounds(BoundsMode::Engine);
+        if crate::aola_local_appearance::has_packs()
+            && crate::aola_h5_pet::is_mod_enabled()
+            && let Some(bitmap) = Into::<DisplayObject<'gc>>::into(self).as_bitmap()
+            && let Some(extra) = bitmap.battle_filter_bounds(*matrix, *view_matrix)
+        {
+            bounds = bounds.union(&extra);
+            *animated_art = true;
+        }
 
         if let Some(ctr) = self.as_container() {
             for child in ctr.iter_render_list() {
                 let matrix = *matrix * child.base().matrix();
                 bounds =
-                    bounds.union(&child.render_bounds_with_transform(&matrix, true, view_matrix));
+                    bounds.union(&child.render_bounds_with_transform(&matrix, true, view_matrix, animated_art));
             }
         }
 

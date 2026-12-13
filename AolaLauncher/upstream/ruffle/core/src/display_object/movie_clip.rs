@@ -175,6 +175,8 @@ pub struct MovieClipData<'gc> {
     shared: Lock<Gc<'gc, MovieClipShared<'gc>>>,
 
     tag_stream_pos: Cell<u64>,
+    #[collect(require_static)]
+    aola_bag_visual: Cell<Option<(std::num::NonZeroU32, crate::aola_local_appearance::VisualSlot)>>,
 
     // Unlike most other DisplayObjects, a MovieClip can have an AVM1
     // side and an AVM2 side simultaneously.
@@ -214,6 +216,7 @@ pub struct MovieClipData<'gc> {
     current_frame: Cell<FrameNumber>,
 
     flags: Cell<MovieClipFlags>,
+    aola_non_attack_skill: Cell<bool>,
     clip_event_flags: Cell<ClipEventFlag>,
 
     has_pending_script: Cell<bool>,
@@ -248,6 +251,7 @@ impl<'gc> MovieClipData<'gc> {
             }),
             shared: Lock::new(Gc::new(mc, shared)),
             tag_stream_pos: Cell::new(0),
+            aola_bag_visual: Cell::new(None),
             current_frame: Cell::new(0),
             audio_stream: Cell::new(None),
             object1: Lock::new(None),
@@ -255,6 +259,7 @@ impl<'gc> MovieClipData<'gc> {
             clip_event_handlers: OnceCell::new(),
             clip_event_flags: Cell::new(ClipEventFlag::empty()),
             flags: Cell::new(MovieClipFlags::empty()),
+            aola_non_attack_skill: Cell::new(false),
             drawing: OnceCell::new(),
             avm2_enabled: Cell::new(true),
             avm2_use_hand_cursor: Cell::new(true),
@@ -278,6 +283,27 @@ impl<'gc> MovieClipData<'gc> {
 }
 
 impl<'gc> MovieClip<'gc> {
+    pub(crate) fn set_aola_bag_visual(self, id: Option<u32>, slot: crate::aola_local_appearance::VisualSlot) {
+        let visual = id.and_then(std::num::NonZeroU32::new).map(|id| (id, slot));
+        if self.0.aola_bag_visual.replace(visual) != visual {
+            self.invalidate_cached_bitmap();
+        }
+    }
+
+    pub(crate) fn aola_bag_visual(self) -> Option<(u32, crate::aola_local_appearance::VisualSlot)> {
+        self.0.aola_bag_visual.get().map(|(id, portrait)| (id.get(), portrait))
+    }
+
+    pub(crate) fn set_aola_non_attack_skill(self, casting: bool) {
+        if self.0.aola_non_attack_skill.replace(casting) != casting {
+            self.invalidate_cached_bitmap();
+        }
+    }
+
+    pub(crate) fn aola_non_attack_skill(self) -> bool {
+        self.0.aola_non_attack_skill.get()
+    }
+
     pub fn downgrade(self) -> MovieClipWeak<'gc> {
         MovieClipWeak(Gc::downgrade(self.0))
     }
@@ -2679,7 +2705,8 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             if is_playing {
                 let mut fast_forwarded = false;
                 let visuals = crate::battle_visuals::options();
-                if visuals.enabled()
+                let recording = crate::battle_visuals::is_recording_unblocked();
+                if (visuals.enabled() || recording)
                     && self.header_frames() > 2
                     && self.current_frame() < self.header_frames()
                     && let Some(obj) = self.object2()
@@ -2687,7 +2714,8 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                     use crate::avm2::object::TObject as _;
                     let local_name = obj.instance_class().name().local_name();
                     let local = local_name.to_utf8_lossy();
-                    if visuals.matches_clip_name(&local) {
+                    let maybe_hide = visuals.enabled() && visuals.matches_clip_name(&local);
+                    if maybe_hide || recording {
                         let class = obj
                             .instance_class()
                             .name()
@@ -2705,19 +2733,29 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                                     .into_owned()
                             })
                             .unwrap_or_else(|| "none".to_owned());
-                        if context
+                        let root_url = context
                             .stage
                             .root_clip()
-                            .is_some_and(|root| visuals.hides(root.movie().url(), &class, &parent))
-                        {
-                            // Skip only empty frames without AVM2 frame scripts so intermediate
-                            // callbacks (e.g., `showPet` in AppearMovie) always execute in order!
-                            let cur = self.current_frame();
+                            .map(|root| root.movie().url().to_owned());
+                        let should_hide = maybe_hide
+                            && root_url
+                                .as_deref()
+                                .is_some_and(|url| visuals.hides(url, &class, &parent));
+                        if should_hide {
+                            // Fast-forward through all intermediate script frames in a single
+                            // tick (FIFO action order preserved) so switch/appear/effect clips
+                            // complete instantaneously like MyPro while still firing `showPet`
+                            // and completion callbacks in exact order.
                             let total = self.header_frames();
-                            let target = ((cur + 1)..=total)
-                                .find(|&f| self.has_frame_script(f))
-                                .unwrap_or(total);
-                            if target > cur + 1 {
+                            let mut hops = 0u8;
+                            while hops < 8 && self.playing() && self.current_frame() < total {
+                                let cur = self.current_frame();
+                                let target = ((cur + 1)..=total)
+                                    .find(|&f| self.has_frame_script(f))
+                                    .unwrap_or(total);
+                                if target <= cur {
+                                    break;
+                                }
                                 self.goto_frame(
                                     context,
                                     GotoInfo {
@@ -2726,7 +2764,21 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                                     },
                                 );
                                 fast_forwarded = true;
+                                hops += 1;
+                                if target >= total {
+                                    break;
+                                }
                             }
+                        } else if recording
+                            && let Some(url) = root_url.as_deref()
+                        {
+                            crate::battle_visuals::record_unblocked_clip(
+                                url,
+                                &class,
+                                &local,
+                                &parent,
+                                self.header_frames(),
+                            );
                         }
                     }
                 }
@@ -2829,6 +2881,9 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
+        if crate::aola_battle_bg::render_if_active(self.into(), context) {
+            return;
+        }
         if crate::aola_spine::render_mod_peticon(self, context) {
             return;
         }
@@ -3299,6 +3354,12 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
         point: Point<Twips>,
         require_button_mode: bool,
     ) -> Avm2MousePick<'gc> {
+        if self.visible()
+            && let Some((id, crate::aola_local_appearance::VisualSlot::BackpackPanel)) = self.aola_bag_visual()
+            && crate::aola_local_appearance::bag_info_hidden(id)
+        {
+            return Avm2MousePick::Hit(self.into());
+        }
         // Don't do anything if run in an AVM1 context.
         if !self.movie().is_action_script_3() {
             return Avm2MousePick::Miss;

@@ -249,6 +249,7 @@ pub fn exec<'gc>(
     ) {
         return Ok(strategy);
     }
+    super::aola_avm2_hook::observe_visual_method(method, receiver, user_arguments, activation);
     let (replacement, _visual_scope) =
         super::aola_avm2_hook::visual_method_context(method, receiver, user_arguments);
     let mut visual_arguments;
@@ -399,7 +400,9 @@ pub fn exec<'gc>(
         }
     };
     activation.context.avm2.pop_call(mc);
-    if ret.is_ok() {
+    if let Ok(value) = &ret {
+        super::aola_avm2_hook::observe_visual_return(method, receiver, user_arguments, *value, activation);
+        super::aola_avm2_hook::update_skill_visual(method, receiver, user_arguments);
         super::aola_avm2_hook::on_method_exit(method, receiver, activation);
     }
     ret

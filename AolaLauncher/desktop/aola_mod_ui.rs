@@ -11,6 +11,7 @@ enum ModTab {
     Skin,
     OfficialPoster,
     CustomPoster,
+    CustomAppearance,
     ActiveRules,
 }
 
@@ -24,6 +25,8 @@ struct ModUiState {
     status: String,
     catalog_request: Option<std::sync::mpsc::Receiver<anyhow::Result<(catalog::Catalog, bool)>>>,
     catalog_ready: bool,
+    workshop: Option<std::sync::mpsc::Receiver<String>>,
+    custom_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     catalog_error: Option<String>,
     poster_versions: BTreeMap<String, String>,
     pet_catalog: BTreeMap<String, String>,
@@ -43,6 +46,8 @@ impl Default for ModUiState {
             status: String::new(),
             catalog_request: None,
             catalog_ready: false,
+            workshop: None,
+            custom_job: None,
             catalog_error: None,
             poster_versions: BTreeMap::new(),
             pet_catalog: BTreeMap::new(),
@@ -260,7 +265,11 @@ fn dark_glass_visuals() -> egui::Visuals {
     v
 }
 
-pub fn show(ctx: &egui::Context) {
+pub fn is_open() -> bool {
+    OPEN.get() && ruffle_core::aola_h5_pet::is_mod_enabled()
+}
+
+pub fn show(ui: &mut egui::Ui) {
     if !OPEN.get() {
         return;
     }
@@ -275,15 +284,7 @@ pub fn show(ctx: &egui::Context) {
         .inner_margin(egui::Margin::same(14));
 
     let mut close_clicked = false;
-    egui::Window::new("xingqi_appearance_mod_window")
-        .title_bar(false)
-        .frame(glass_window)
-        .default_pos(egui::pos2(90.0, 56.0))
-        .default_size(egui::vec2(860.0, 560.0))
-        .min_size(egui::vec2(560.0, 400.0))
-        .resizable(true)
-        .movable(true)
-        .show(ctx, |ui| {
+    egui::CentralPanel::default().frame(glass_window).show(ui, |ui| {
             ui.style_mut().visuals = dark_glass_visuals();
 
             // Custom dark-glass header bar
@@ -294,7 +295,6 @@ pub fn show(ctx: &egui::Context) {
                         .size(16.0)
                         .color(egui::Color32::from_rgb(142, 204, 255)),
                 );
-                ui.weak("（拖动空白处移动 · 拖动四边自由缩放）");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
@@ -336,8 +336,30 @@ pub fn show(ctx: &egui::Context) {
                             .hint_text("如 6000"),
                     );
                     ui.separator();
+                    if let Some(rx) = &st.workshop {
+                        loop {
+                            match rx.try_recv() {
+                                Ok(msg) => st.status = msg,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                Err(_) => {
+                                    st.workshop = None;
+                                    if st.status.starts_with("工坊") {st.status.clear();}
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    let label=if st.workshop.is_some() {"工坊已打开"} else {"改模工坊"};
+                    if ui.add_enabled(st.workshop.is_none() && st.custom_job.is_none(),egui::Button::new(label))
+                        .on_hover_text("独立窗口制作资源包。打开时填写源编号即可直接应用。").clicked()
+                        && let Err(e)=launch_workshop(st,ui.ctx().clone()){
+                            st.status=format!("无法启动改模工坊：{e}");
+                        }
                     let active_count =
                         aola_h5_pet::list_pet_mods().len() + aola_h5_pet::list_poster_mods().len();
+                    if ui.selectable_label(st.tab == ModTab::CustomAppearance, "自定义改模").clicked() {
+                        st.tab = ModTab::CustomAppearance;
+                    }
                     let form_cnt = st.pet_catalog.len();
                     let skin_cnt = st.skin_catalog.len();
                     let poster_cnt = st.poster_catalog.len();
@@ -389,6 +411,7 @@ pub fn show(ctx: &egui::Context) {
                     ModTab::Skin => show_catalog_grid(ui, st, true),
                     ModTab::OfficialPoster => show_official_poster_tab(ui, st),
                     ModTab::CustomPoster => show_custom_poster_tab(ui, st),
+                    ModTab::CustomAppearance => show_custom_appearance(ui, st),
                     ModTab::ActiveRules => show_rules_tab(ui, st),
                 }
 
@@ -781,6 +804,117 @@ fn show_custom_poster_tab(ui: &mut egui::Ui, st: &mut ModUiState) {
     });
 }
 
+fn launch_workshop(st: &mut ModUiState, ctx: egui::Context) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let id = st.src_id.trim().parse::<u32>().unwrap_or_default();
+    let exe = std::env::current_exe()?.with_file_name("xingqi-workshop.exe");
+    let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")
+        .ok_or_else(||std::io::Error::other("找不到本地应用目录"))?)
+        .join("Xingqi").join("Workshop").join("Packs");
+    let mut child = Command::new(exe).arg(id.to_string())
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("xingqi-workshop".into()).spawn(move || {
+        let mut input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        for line in output.lines().map_while(Result::ok) {
+            if id == 0 || line.len()!=32 || !line.bytes().all(|c|c.is_ascii_hexdigit()) { break; }
+            let path = root.join(line).join("manifest.json");
+            let result=ruffle_core::aola_local_appearance::apply(id, &path);
+            let msg = match result {
+                Ok(name) => format!("OK 已应用 {name} 到 #{id}。重新打开背包或进入战斗查看。"),
+                Err(e) => format!("ERR 应用失败：{e}"),
+            }.replace(['\r','\n'], " ");
+            let _ = tx.send(msg[3..].trim().to_owned());
+            ctx.request_repaint();
+            if writeln!(input, "{msg}").is_err() {break}
+        }
+        drop(input);
+        if !child.wait().is_ok_and(|s|s.success()) {
+            let _ = tx.send("改模工坊异常退出，请检查 WebView2 环境。".into());
+        }
+        drop(tx);
+        ctx.request_repaint();
+    })?;
+    st.workshop = Some(rx);
+    st.tab = ModTab::CustomAppearance;
+    st.status = if id==0 {"工坊已打开。填写源编号后重新打开可直接应用。".into()} else {format!("工坊目标为 #{id}，关闭工坊后可重新选择。")};
+    Ok(())
+}
+
+
+fn show_custom_appearance(ui: &mut egui::Ui, st: &mut ModUiState) {
+    use ruffle_core::aola_local_appearance as local;
+    if let Some(job) = &st.custom_job {
+        match job.try_recv() {
+            Ok(Ok(name)) => {
+                st.status = format!("已应用 {name}。重新打开背包或进战查看。");
+                st.custom_job = None;
+            }
+            Ok(Err(error)) => {
+                st.status = format!("导入失败：{error}");
+                st.custom_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                st.status = "导入任务已中断".into();
+                st.custom_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ui.weak("正在检查资源包…");
+            }
+        }
+    }
+    let source = st.src_id.trim().parse::<u32>().ok().filter(|id| *id > 0);
+    if ui.add_enabled(source.is_some() && st.custom_job.is_none(), egui::Button::new("导入资源包并应用")).clicked()
+        && let Some(source) = source
+        && let Some(path) = rfd::FileDialog::new().add_filter("改模资源清单", &["json"]).pick_file()
+    {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let repaint = ui.ctx().clone();
+        match std::thread::Builder::new().name("aola-custom-import".into()).spawn(move || {
+            let _ = sender.send(local::apply(source, &path));
+            repaint.request_repaint();
+        }) {
+            Ok(_) => st.custom_job = Some(receiver),
+            Err(error) => st.status = error.to_string(),
+        }
+    }
+    if source.is_none() {
+        ui.weak("请输入要替换的源亚比编号。");
+    }
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (id, name) in local::list() {
+            ui.push_id(id, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("#{id}  {name}"));
+                    if let Some(mut show) = local::bag_poster_enabled(id)
+                        && ui.checkbox(&mut show, "背包海报").on_hover_text("优先显示资源包海报，关闭后恢复背包立绘").changed()
+                    {
+                        st.status = match local::set_bag_poster(id, show) {
+                            Ok(()) => format!("#{id} 背包海报已{}", if show { "开启" } else { "关闭" }),
+                            Err(e) => format!("海报设置保存失败：{e}"),
+                        };
+                    }
+                    if local::bag_poster_enabled(id) == Some(true) {
+                        let mut hide = local::bag_info_hidden(id);
+                        if ui.checkbox(&mut hide, "隐藏背包信息").on_hover_text("仅显示这张海报。再打开形象改模取消勾选即可恢复操作").changed() {
+                            local::set_bag_info_hidden(id, hide);
+                            st.status = if hide { "已隐藏背包信息，重新打开形象改模取消勾选即可恢复。" } else { "已恢复背包信息。" }.into();
+                        }
+                    }
+                    if ui.add_enabled(st.custom_job.is_none(), egui::Button::new("移除绑定")).clicked() {
+                        st.status = match local::remove(id) {
+                            Ok(()) => format!("已移除 #{id} 的自定义资源包绑定。"),
+                            Err(error) => format!("移除失败：{error}"),
+                        };
+                    }
+                });
+            });
+        }
+    });
+}
+
 fn show_rules_tab(ui: &mut egui::Ui, st: &mut ModUiState) {
     ui.horizontal_wrapped(|ui| {
         if ui.button("导出方案").clicked()
@@ -845,4 +979,25 @@ fn show_rules_tab(ui: &mut egui::Ui, st: &mut ModUiState) {
                 });
             }
         });
+}
+
+#[cfg(windows)]
+pub fn play_cutin(window:&winit::window::Window){
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::{io::Write,process::{Command,Stdio},sync::atomic::{AtomicBool,Ordering}};
+    static PLAYING:AtomicBool=AtomicBool::new(false);
+    let Some(data)=ruffle_core::aola_local_appearance::take_cutin() else{return};
+    let Ok(handle)=window.window_handle() else{return};
+    let RawWindowHandle::Win32(win)=handle.as_raw() else{return};
+    let hwnd=win.hwnd.get().to_string();
+    let Ok(exe)=std::env::current_exe() else{return};
+    if PLAYING.swap(true,Ordering::AcqRel){return}
+    if std::thread::Builder::new().name("xingqi-cutin".into()).spawn(move||{
+        if let Ok(mut c)=Command::new(exe.with_file_name("xingqi-workshop.exe"))
+            .arg("--cutin").arg(hwnd).stdin(Stdio::piped()).spawn(){
+            if let Some(mut w)=c.stdin.take(){let _=w.write_all(&data);}
+            let _=c.wait();
+        }
+        PLAYING.store(false,Ordering::Release);
+    }).is_err(){PLAYING.store(false,Ordering::Release)}
 }

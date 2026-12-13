@@ -549,11 +549,29 @@ pub trait TDisplayObjectContainer<'gc>:
     /// Renders the children of this container in render list order.
     #[no_dynamic]
     fn render_children(self, context: &mut RenderContext<'_, 'gc>) {
+        let display: DisplayObject<'gc> = self.into();
+        let local_appearance = display.as_movie_clip().and_then(|clip| clip.aola_bag_visual());
+        use crate::aola_local_appearance::VisualSlot;
+        let (local_appearance, poster) = match local_appearance {
+            Some((id, VisualSlot::BackpackPanel)) => {
+                let drawn = crate::aola_spine::draw_bag_poster(display, id, context);
+                if drawn && crate::aola_local_appearance::bag_info_hidden(id) {
+                    return;
+                }
+                (None, drawn)
+            }
+            other => (other, false),
+        };
+        let mut custom_drawn = false;
         let mut clip_depth = 0;
         let mut clip_depth_stack: Vec<(Depth, DisplayObject<'_>)> = vec![];
         for child in self.iter_render_list() {
             let depth = child.depth();
-
+            if poster && child.name().is_some_and(|name|
+                name == WStr::from_units(b"mcpackagebg") || name == WStr::from_units(b"mcpackagebgcontainer")
+                || name == WStr::from_units(b"commonLiZiMv")) {
+                continue;
+            }
             child.pre_render(context);
 
             // Check if we need to pop off a mask.
@@ -578,6 +596,26 @@ pub trait TDisplayObjectContainer<'gc>:
                 // Either a normal visible child, or a descendant of a mask object
                 // that we're drawing. The 'visible' flag is ignored for all descendants
                 // of a mask.
+                if let Some((id, slot)) = local_appearance
+                    && !context.commands.drawing_mask()
+                    && crate::aola_spine::is_local_art_child(child, slot)
+                {
+                    // Replace every stock art layer once the custom layer has drawn.
+                    // The mask and equipment layers still follow the native ordering.
+                    if slot == VisualSlot::BackpackPortrait
+                        && crate::aola_local_appearance::has_packs()
+                        && crate::aola_local_appearance::bag_poster_enabled(id) == Some(true)
+                        && display.parent().and_then(|p| p.parent()).and_then(|p| p.as_movie_clip())
+                            .is_some_and(|p| p.aola_bag_visual() == Some((id, VisualSlot::BackpackPanel)))
+                    { continue; }
+                    if custom_drawn {
+                        continue;
+                    }
+                    custom_drawn = crate::aola_spine::render_local_bag_child(child, id, slot, context);
+                    if custom_drawn {
+                        continue;
+                    }
+                }
                 child.render(context);
             }
         }

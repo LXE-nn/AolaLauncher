@@ -219,6 +219,9 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
             }
         };
 
+        if matches!(request.method(), NavigationMethod::Get) {
+            ruffle_core::aola_local_appearance::record_url(processed_url.as_str());
+        }
         if processed_url.scheme() == "https" && processed_url.host_str() == Some("aola.100bt.com")
             && std::env::var("AOLA_START_URL").ok().as_deref() == Some(processed_url.as_str())
             && let Some(file) = std::env::var_os("AOLA_START_FILE") {
@@ -232,10 +235,13 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
             return async_return(Ok(response));
         }
 
-        // === 本地 SWF 替换（可选，默认关闭）===
-        // 允许用本地 SWF 文件替换指定的游戏模块，用于调试和 A/B 对比。
+        // === MyPro 式 SWF 替换（2026-12-05 移植）===
+        // MyPro 启动日志：`OVERRIDES installed 8 embedded SWF modules`，
+        // 它把 8 个游戏 SWF 换成自己改过的版本（解锁判定、socket 通讯、战斗等）。
+        // 我们此前完全没有这套机制——跑的是官方原版 SWF，所以出现
+        // 「章节进度 30/30 却显示未解锁」这类差异。
         //
-        // 路径与本地文件的对应关系：
+        // 规则来自 MyPro 二进制的字符串表，顺序与 embed SWF 一一对应：
         //   /play/start.swf                       → start.swf
         //   /play/material/materialservice.swf    → materialservice.swf
         //   /play/library/socketclient.swf        → socket.swf
@@ -250,8 +256,9 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
         {
             // 2026-12-05 修正：真实 URL 带版本号波浪号，如
             // `/play/library/socketclient~2026102936286521.swf`。
-            // 匹配串是**不含 .swf 的路径前缀**（`socketclient~`），
-            // 用实际 URL 中出现的前缀来匹配。
+            // MyPro 的匹配串是**不含 .swf 的路径前缀**（`socketclient`），
+            // 我们第一版写成 `socketclient.swf` 所以一条都没命中。
+            // 这里用实际 URL 中出现的前缀来匹配。
             static OVERRIDES: &[(&str, &str)] = &[
                 ("/play/library/socketclient~", "socket.swf"),
                 ("/play/material/materialservice~", "materialservice.swf"),
@@ -354,6 +361,7 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     if h5_on
                         && let Some(source) = ruffle_core::aola_h5_pet::parse_petfighticon_id(url_str)
                         && ruffle_core::aola_h5_pet::resolve_pet_mod(source) == source
+                        && ruffle_core::aola_local_appearance::icon(source, true).is_none()
                     {
                         let swf_cache_key =
                             ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_pfi", url_str);
@@ -375,6 +383,12 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     }
                     // 2) General versioned static game asset in swf-cache (excludes H5-upgraded
                     //    SWF families when H5 is enabled so their upgraders always run).
+                    let has_local_visual = ruffle_core::aola_h5_pet::parse_petfighticon_id(url_str)
+                        .is_some_and(|id| ruffle_core::aola_local_appearance::icon(id, true).is_some())
+                        || ruffle_core::aola_h5_pet::parse_plain_peticon_id(url_str)
+                            .is_some_and(|id| ruffle_core::aola_local_appearance::icon(id, false).is_some())
+                        || ruffle_core::aola_h5_pet::parse_petskinbackground_id(url_str)
+                            .is_some_and(|id| ruffle_core::aola_local_appearance::poster(id).is_some());
                     let is_h5_upgraded = h5_on
                         && (ruffle_core::aola_h5_pet::parse_petfighticon_id(url_str).is_some()
                             || ruffle_core::aola_h5_pet::parse_plain_peticon_id(url_str).is_some()
@@ -382,11 +396,24 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                                 .is_some()
                             || (ruffle_core::aola_h5_pet::is_act_icon_enabled()
                                 && url_str.contains("/baricons/")));
-                    if !is_h5_upgraded
+                    if !is_h5_upgraded && !has_local_visual
                         && ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(url_str)
                         && let Some(cached_bytes) =
                             ruffle_core::aola_h5_pet::static_cache_get(url_str)
                     {
+                        if url_str.starts_with("https://aola.100bt.com/play/config")
+                            && url_str.contains(".xml")
+                        {
+                            let xml_bytes = cached_bytes.clone();
+                            std::thread::Builder::new()
+                                .name("aola-config-xml-parse".to_string())
+                                .spawn(move || {
+                                    ruffle_core::aola_packet_tap::ingest_official_config_xml(
+                                        &xml_bytes,
+                                    );
+                                })
+                                .ok();
+                        }
                         maybe_spawn_spine_fetch(url_str, &client);
                         let response: Box<dyn SuccessResponse> = Box::new(Response {
                             url: url_str.to_string(),
@@ -503,17 +530,19 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                 // Optional H5 HD pet portrait upgrade (isolated strictly to static `petfighticon` SWFs;
                 // never touches login, cookies, or non-peticon requests).
                 if matches!(request.method(), NavigationMethod::Get)
-                    && ruffle_core::aola_h5_pet::is_enabled()
                     && let Some(pet_id) = ruffle_core::aola_h5_pet::parse_petfighticon_id(&url)
+                    && (ruffle_core::aola_h5_pet::is_enabled()
+                        || ruffle_core::aola_local_appearance::icon(pet_id, true).is_some())
                 {
+                    let local_icon = ruffle_core::aola_local_appearance::icon(pet_id, true);
                     let original_id = pet_id.to_owned();
                     let target_id = ruffle_core::aola_h5_pet::resolve_pet_mod(&original_id);
                     let is_mod = original_id != target_id;
                     let cache_identity = if is_mod { format!("{url}|target={target_id}") } else { url.clone() };
                     let swf_cache_key =
                         ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_pfi", &cache_identity);
-                    if let Some(cached_swf) =
-                        ruffle_core::aola_h5_pet::disk_cache_get(&swf_cache_key)
+                    if local_icon.is_none()
+                        && let Some(cached_swf) = ruffle_core::aola_h5_pet::disk_cache_get(&swf_cache_key)
                     {
                         let response: Box<dyn SuccessResponse> = Box::new(Response {
                             url,
@@ -534,9 +563,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     let face_key = format!("pet_face_{pet_id}.png");
                     let h5_client_half: reqwest::Client = (*client).clone();
                     let h5_client_face: reqwest::Client = (*client).clone();
+                    let has_local_icon = local_icon.is_some();
                     let upgraded_result = spawn_tokio(async move {
                         let half_fut = async move {
-                            if !need_half_fetch {
+                            if !need_half_fetch || has_local_icon {
                                 return None;
                             }
                             if let Some(cached) = ruffle_core::aola_h5_pet::disk_cache_get(&half_key) {
@@ -555,7 +585,12 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                             ruffle_core::aola_h5_pet::disk_cache_put(&half_key, &bytes);
                             Some(bytes)
                         };
-                        let face_fut = load_mod_face(h5_client_face, pet_id, face_url, face_key, is_mod);
+                        let face_fut = async move {
+                            match local_icon {
+                                Some(bytes) => Some(bytes.to_vec()),
+                                None => load_mod_face(h5_client_face, pet_id, face_url, face_key, is_mod).await,
+                            }
+                        };
                         let (orig_res, half_png, face_png) =
                             tokio::join!(response.bytes(), half_fut, face_fut);
                         let orig = orig_res?;
@@ -566,7 +601,9 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                             face_png.as_deref(),
                         ) {
                             Some(upgraded) => {
-                                ruffle_core::aola_h5_pet::disk_cache_put(&swf_cache_key, &upgraded);
+                                if !has_local_icon {
+                                    ruffle_core::aola_h5_pet::disk_cache_put(&swf_cache_key, &upgraded);
+                                }
                                 upgraded
                             }
                             None => orig.to_vec(),
@@ -593,9 +630,11 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
 
                 // Official H5 HD warehouse & pokedex plain peticon upgrade (`/play/peticon/peticon{id}.swf`).
                 if matches!(request.method(), NavigationMethod::Get)
-                    && ruffle_core::aola_h5_pet::is_enabled()
                     && let Some(pet_id) = ruffle_core::aola_h5_pet::parse_plain_peticon_id(&url)
+                    && (ruffle_core::aola_h5_pet::is_enabled()
+                        || ruffle_core::aola_local_appearance::icon(pet_id, false).is_some())
                 {
+                    let local_icon = ruffle_core::aola_local_appearance::icon(pet_id, false);
                     let pet_id = pet_id.to_owned();
                     ruffle_core::aola_h5_pet::record_known_pet(&pet_id, "");
                     let eff_id = ruffle_core::aola_h5_pet::resolve_pet_mod(&pet_id);
@@ -604,7 +643,12 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     let h5_client: reqwest::Client = (*client).clone();
                     let upgraded_result = spawn_tokio(async move {
                         let is_mod = eff_id != pet_id;
-                        let face_fut = load_mod_face(h5_client, eff_id, face_url, face_key, is_mod);
+                        let face_fut = async move {
+                            match local_icon {
+                                Some(bytes) => Some(bytes.to_vec()),
+                                None => load_mod_face(h5_client, eff_id, face_url, face_key, is_mod).await,
+                            }
+                        };
                         let (orig_res, face_png) = tokio::join!(response.bytes(), face_fut);
                         let orig = orig_res?;
                         let final_bytes = face_png
@@ -635,10 +679,11 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
 
                 // Official H5 1600x934 HD skin poster/background upgrade + custom poster mod
                 if matches!(request.method(), NavigationMethod::Get)
-                    && ruffle_core::aola_h5_pet::is_enabled()
-                    && let Some(bg_id) =
-                        ruffle_core::aola_h5_pet::parse_petskinbackground_id(&url)
+                    && let Some(bg_id) = ruffle_core::aola_h5_pet::parse_petskinbackground_id(&url)
+                    && (ruffle_core::aola_h5_pet::is_enabled()
+                        || ruffle_core::aola_local_appearance::poster(bg_id).is_some())
                 {
+                    let custom_poster = ruffle_core::aola_local_appearance::poster(bg_id);
                     let poster_mod = ruffle_core::aola_h5_pet::resolve_poster_mod(bg_id);
                     let eff_bg_id = match &poster_mod {
                         Some(ruffle_core::aola_h5_pet::PosterMod::Official(id)) => id.clone(),
@@ -653,6 +698,9 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     let h5_client: reqwest::Client = (*client).clone();
                     let upgraded_result = spawn_tokio(async move {
                         let bg_fut = async move {
+                            if let Some(image) = custom_poster {
+                                return Some(image.to_vec());
+                            }
                             if let Some(path) = local_file {
                                 return std::fs::read(path).ok();
                             }
@@ -793,6 +841,42 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                 // and battle models (`fightassets/bitmap/pet`).
                 if matches!(request.method(), NavigationMethod::Get) {
                     maybe_spawn_spine_fetch(&url, &client);
+                }
+
+                // Ingest official Aola Star `config~*.xml` for the full 2,000+ scene catalog.
+                if matches!(request.method(), NavigationMethod::Get)
+                    && url.starts_with("https://aola.100bt.com/play/config")
+                    && url.contains(".xml")
+                {
+                    let bytes_res = spawn_tokio(response.bytes()).await;
+                    let bytes = bytes_res
+                        .map_err(|e| ErrorResponse {
+                            url: url.clone(),
+                            error: Error::FetchError(e.to_string()),
+                        })?
+                        .to_vec();
+                    let parse_bytes = bytes.clone();
+                    let cache_url = url.clone();
+                    std::thread::Builder::new()
+                        .name("aola-config-xml-parse".to_string())
+                        .spawn(move || {
+                            ruffle_core::aola_packet_tap::ingest_official_config_xml(&parse_bytes);
+                            if ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(&cache_url) {
+                                ruffle_core::aola_h5_pet::static_cache_put(&cache_url, &parse_bytes);
+                            }
+                        })
+                        .ok();
+                    let response: Box<dyn SuccessResponse> = Box::new(Response {
+                        url,
+                        response_body: ResponseBody::File(Ok(bytes)),
+                        trace_id: trace,
+                        trace_asset,
+                        resource_dump,
+                        text_encoding,
+                        status,
+                        redirected,
+                    });
+                    return Ok(response);
                 }
 
                 // Populate local disk cache (`swf-cache`) for immutable versioned static assets.
@@ -1297,6 +1381,8 @@ fn maybe_spawn_spine_fetch(url: &str, client: &reqwest::Client) {
         };
         let json_url = format!("{base_url}/{stem}.json");
         let atlas_url = format!("{base_url}/{stem}.atlas");
+        ruffle_core::aola_local_appearance::record_url(&json_url);
+        ruffle_core::aola_local_appearance::record_url(&atlas_url);
         let (mut json_bytes, mut atlas_bytes) = tokio::join!(
             fetch_cached(json_url, format!("spine_{spine_key_bg}_{stem}.json")),
             fetch_cached(atlas_url, format!("spine_{spine_key_bg}_{stem}.atlas"))
@@ -1343,6 +1429,7 @@ fn maybe_spawn_spine_fetch(url: &str, client: &reqwest::Client) {
         let mut join_set = tokio::task::JoinSet::new();
         for (idx, page_png) in page_files.into_iter().enumerate() {
             let png_url = format!("{base_url}/{page_png}");
+            ruffle_core::aola_local_appearance::record_url(&png_url);
             let ck = format!("spine_{spine_key_bg}_{page_png}");
             let fut = fetch_cached(png_url, ck);
             join_set.spawn(async move { (idx, fut.await) });

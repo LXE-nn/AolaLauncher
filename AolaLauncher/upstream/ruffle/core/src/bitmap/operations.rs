@@ -1546,7 +1546,7 @@ pub fn draw<'gc>(
     };
 
     // Battle HUD circular avatars (`PetHeadIconHandler` / `NewHPBar` draw upgraded 250x250
-    // avatars into a 60x60 BitmapData, which crushes resolution). Render a 4x
+    // avatars into a 60x60 BitmapData, which crushes resolution even in MyPro). Render a 4x
     // HiDPI (240x240) offscreen copy for all 40..=96 DisplayObject draws so AS3 keeps its
     // exact logical dimensions while the GPU displays razor-sharp H5 HD resolution.
     let mut hd_override_result = None;
