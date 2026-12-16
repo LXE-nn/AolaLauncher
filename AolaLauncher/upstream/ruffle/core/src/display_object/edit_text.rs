@@ -463,6 +463,18 @@ impl<'gc> EditText<'gc> {
         }
 
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     pub fn html_text(self) -> WString {
@@ -547,6 +559,18 @@ impl<'gc> EditText<'gc> {
             .borrow_mut()
             .set_text_format(from, to, &tf);
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     pub fn is_editable(self) -> bool {
@@ -580,6 +604,18 @@ impl<'gc> EditText<'gc> {
     pub fn set_password(self, is_password: bool, context: &mut UpdateContext<'gc>) {
         self.set_flag(EditTextFlag::PASSWORD, is_password);
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     pub fn restrict(self) -> Option<WString> {
@@ -593,6 +629,18 @@ impl<'gc> EditText<'gc> {
     pub fn set_multiline(self, is_multiline: bool, context: &mut UpdateContext<'gc>) {
         self.set_flag(EditTextFlag::MULTILINE, is_multiline);
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     pub fn is_selectable(self) -> bool {
@@ -610,6 +658,18 @@ impl<'gc> EditText<'gc> {
     pub fn set_word_wrap(self, is_word_wrap: bool, context: &mut UpdateContext<'gc>) {
         self.set_flag(EditTextFlag::WORD_WRAP, is_word_wrap);
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     pub fn autosize(self) -> AutoSizeMode {
@@ -619,6 +679,18 @@ impl<'gc> EditText<'gc> {
     pub fn set_autosize(self, asm: AutoSizeMode, context: &mut UpdateContext<'gc>) {
         self.0.autosize.set(asm);
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     pub fn has_background(self) -> bool {
@@ -680,6 +752,18 @@ impl<'gc> EditText<'gc> {
     pub fn set_is_device_font(self, context: &mut UpdateContext<'gc>, is_device_font: bool) {
         self.set_flag(EditTextFlag::USE_OUTLINES, !is_device_font);
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     pub fn font_type(self) -> FontType {
@@ -761,6 +845,18 @@ impl<'gc> EditText<'gc> {
             self.0.parse_html(&html);
         }
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     pub fn is_fte(self) -> bool {
@@ -851,6 +947,18 @@ impl<'gc> EditText<'gc> {
     ) {
         self.0.text_spans.borrow_mut().replace_text(from, to, text);
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     /// Returns the variable that this text field is bound to.
@@ -1874,6 +1982,10 @@ impl<'gc> EditText<'gc> {
                     ..
                 } = ime_data;
 
+                let cur_len = self.0.text_spans.borrow().text().len();
+                let old_ime_start = old_ime_start.min(cur_len);
+                let old_ime_end = old_ime_end.min(cur_len).max(old_ime_start);
+
                 self.replace_text(old_ime_start, old_ime_end, &text, context);
 
                 self.0.ime_data.replace(Some(ImeData {
@@ -1887,7 +1999,10 @@ impl<'gc> EditText<'gc> {
                 });
                 self.set_selection(new_selection);
             }
-            ImeEvent::Commit(text) => self.text_input(text, context),
+            ImeEvent::Commit(text) => {
+                self.ensure_ime_finished(context);
+                self.text_input(text, context);
+            }
         };
     }
 
@@ -1896,14 +2011,17 @@ impl<'gc> EditText<'gc> {
             return ime_data;
         }
 
-        let selection = self.selection().unwrap_or_else(|| {
-            TextSelection::for_position(self.0.text_spans.borrow().text().len())
-        });
-        self.replace_text(selection.start(), selection.end(), WStr::empty(), context);
+        let text_len = self.0.text_spans.borrow().text().len();
+        let selection = self
+            .selection()
+            .unwrap_or_else(|| TextSelection::for_position(text_len));
+        let sel_start = selection.start().min(text_len);
+        let sel_end = selection.end().min(text_len).max(sel_start);
+        self.replace_text(sel_start, sel_end, WStr::empty(), context);
 
         let ime_data = ImeData {
-            ime_start: selection.start(),
-            ime_end: selection.start(),
+            ime_start: sel_start,
+            ime_end: sel_start,
             text: String::new(),
         };
         self.0.ime_data.replace(Some(ime_data.clone()));
@@ -1918,6 +2036,9 @@ impl<'gc> EditText<'gc> {
             return;
         };
 
+        let text_len = self.0.text_spans.borrow().text().len();
+        let ime_start = ime_start.min(text_len);
+        let ime_end = ime_end.min(text_len).max(ime_start);
         self.replace_text(ime_start, ime_end, WStr::empty(), context);
         self.set_selection(Some(TextSelection::for_position(ime_start)));
         self.0.ime_data.take();
@@ -2651,6 +2772,18 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
         bounds.set(bounds.get().with_width(Twips::from_pixels(value)));
         self.base().set_transformed_by_script(true);
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     fn height(self) -> f64 {
@@ -2667,6 +2800,18 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
         bounds.set(bounds.get().with_height(Twips::from_pixels(value)));
         self.base().set_transformed_by_script(true);
         self.relayout(context);
+        // Keep selection clamped within the new text bounds (prevents stale out-of-bounds
+        // caret e.g. 5..5 after AS3 clears placeholder text via `txt.text = ""`, which
+        // otherwise causes IME preedit replacement to append instead of replacing).
+        if let Some(sel) = self.selection() {
+            let len = self.0.text_spans.borrow().text().len();
+            if sel.from() > len || sel.to() > len {
+                self.set_selection(Some(TextSelection::for_range(
+                    sel.from().min(len),
+                    sel.to().min(len),
+                )));
+            }
+        }
     }
 
     fn set_matrix(self, matrix: Matrix) {

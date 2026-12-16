@@ -15,6 +15,7 @@ const MIN_DIM: u32 = 24;
 const MAX_DIM: u32 = 128;
 
 static AI_SR_ENABLED: AtomicBool = AtomicBool::new(true);
+static IN_BATTLE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_enabled() -> bool {
     if std::env::var_os("AOLA_NO_AI_SR").is_some_and(|v| v == "1") {
@@ -25,6 +26,15 @@ pub fn is_enabled() -> bool {
 
 pub fn set_enabled(enabled: bool) {
     AI_SR_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn set_in_battle(in_battle: bool) {
+    IN_BATTLE.store(in_battle, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_in_battle() -> bool {
+    IN_BATTLE.load(Ordering::Relaxed)
 }
 
 pub fn is_eligible(width: u32, height: u32) -> bool {

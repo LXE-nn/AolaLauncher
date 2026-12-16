@@ -25,6 +25,10 @@ struct Panel {
     output_format: Format,
     convert_output: String,
     status: String,
+    cached_rev: u64,
+    cached_records: Vec<PacketRecord>,
+    cached_dropped: u64,
+    cached_capacity: usize,
 }
 
 impl Default for Panel {
@@ -44,6 +48,10 @@ impl Default for Panel {
             output_format: Format::Hex,
             convert_output: String::new(),
             status: String::new(),
+            cached_rev: 0,
+            cached_records: Vec::new(),
+            cached_dropped: 0,
+            cached_capacity: aola_packet_tap::DEFAULT_CAPACITY,
         }
     }
 }
@@ -183,7 +191,17 @@ pub fn show(ui: &mut egui::Ui) {
 }
 
 fn show_capture(ui: &mut egui::Ui, panel: &mut Panel, capturing: bool) {
-    let (records, dropped, capacity) = aola_packet_tap::snapshot();
+    let rev = aola_packet_tap::revision();
+    if panel.cached_rev != rev {
+        let (records, dropped, capacity) = aola_packet_tap::snapshot();
+        panel.cached_records = records;
+        panel.cached_dropped = dropped;
+        panel.cached_capacity = capacity;
+        panel.cached_rev = rev;
+    }
+    let records = &panel.cached_records;
+    let dropped = panel.cached_dropped;
+    let capacity = panel.cached_capacity;
 
     let query = panel.search.trim().to_ascii_lowercase();
     let filtered: Vec<&PacketRecord> = records
@@ -328,58 +346,52 @@ fn show_capture(ui: &mut egui::Ui, panel: &mut Panel, capturing: bool) {
     }
 
     let list_height = (ui.available_height() * 0.54).clamp(160.0, 340.0);
+    let all_selected = !filtered.is_empty()
+        && filtered.iter().all(|r| panel.selected.contains(&r.seq));
+    let mut toggle_all = all_selected;
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut toggle_all, "全选").changed() {
+            if toggle_all {
+                for r in &filtered {
+                    panel.selected.insert(r.seq);
+                }
+            } else {
+                panel.selected.clear();
+            }
+        }
+        ui.weak("类型  |  时间  |  数据内容");
+    });
     egui::ScrollArea::vertical()
         .id_salt("dev-capture-list")
         .max_height(list_height)
         .stick_to_bottom(panel.auto_scroll)
-        .show(ui, |ui| {
-            egui::Grid::new("dev-capture-grid")
-                .striped(true)
-                .spacing([8.0, 4.0])
-                .show(ui, |ui| {
-                    let all_selected = !filtered.is_empty()
-                        && filtered.iter().all(|r| panel.selected.contains(&r.seq));
-                    let mut toggle_all = all_selected;
-                    if ui.checkbox(&mut toggle_all, "").changed() {
-                        if toggle_all {
-                            for r in &filtered {
-                                panel.selected.insert(r.seq);
-                            }
+        .show_rows(ui, 22.0, filtered.len(), |ui, row_range| {
+            for rec in &filtered[row_range] {
+                ui.horizontal(|ui| {
+                    let mut checked = panel.selected.contains(&rec.seq);
+                    if ui.checkbox(&mut checked, "").changed() {
+                        if checked {
+                            panel.selected.insert(rec.seq);
                         } else {
-                            panel.selected.clear();
+                            panel.selected.remove(&rec.seq);
                         }
                     }
-                    ui.weak("类型");
-                    ui.weak("时间");
-                    ui.weak("数据内容");
-                    ui.end_row();
-
-                    for rec in &filtered {
-                        let mut checked = panel.selected.contains(&rec.seq);
-                        if ui.checkbox(&mut checked, "").changed() {
-                            if checked {
-                                panel.selected.insert(rec.seq);
-                            } else {
-                                panel.selected.remove(&rec.seq);
-                            }
-                        }
-                        let (dir_str, dir_color) = match rec.direction {
-                            Direction::Tx => ("send", egui::Color32::from_rgb(95, 180, 255)),
-                            Direction::Rx => ("recv", egui::Color32::from_rgb(100, 215, 145)),
-                        };
-                        ui.colored_label(dir_color, dir_str);
-                        ui.monospace(format_clock(rec.timestamp_ms));
-                        let is_inspected = panel.inspected_seq == Some(rec.seq);
-                        let preview: String = rec.summary.chars().take(120).collect();
-                        if ui
-                            .selectable_label(is_inspected, egui::RichText::new(preview).monospace())
-                            .clicked()
-                        {
-                            panel.inspected_seq = Some(rec.seq);
-                        }
-                        ui.end_row();
+                    let (dir_str, dir_color) = match rec.direction {
+                        Direction::Tx => ("send", egui::Color32::from_rgb(95, 180, 255)),
+                        Direction::Rx => ("recv", egui::Color32::from_rgb(100, 215, 145)),
+                    };
+                    ui.colored_label(dir_color, dir_str);
+                    ui.monospace(format_clock(rec.timestamp_ms));
+                    let is_inspected = panel.inspected_seq == Some(rec.seq);
+                    let preview: String = rec.summary.chars().take(120).collect();
+                    if ui
+                        .selectable_label(is_inspected, egui::RichText::new(preview).monospace())
+                        .clicked()
+                    {
+                        panel.inspected_seq = Some(rec.seq);
                     }
                 });
+            }
         });
 
     ui.separator();

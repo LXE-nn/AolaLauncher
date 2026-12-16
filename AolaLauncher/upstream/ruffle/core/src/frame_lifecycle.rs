@@ -77,25 +77,34 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
         return;
     }
 
+    context.orphan_manager.mark_stage_dirty();
+
+    let t_enter = std::time::Instant::now();
     *context.frame_phase = FramePhase::Enter;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.enter_frame(context);
     });
     stage.enter_frame(context);
+    let enter_us = t_enter.elapsed().as_micros() as u64;
 
+    let t_construct = std::time::Instant::now();
     *context.frame_phase = FramePhase::Construct;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.construct_frame(context);
     });
     stage.construct_frame(context);
     broadcast_frame_constructed(context);
+    let construct_us = t_construct.elapsed().as_micros() as u64;
 
+    let t_scripts = std::time::Instant::now();
     *context.frame_phase = FramePhase::FrameScripts;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.run_frame_scripts(context);
     });
     stage.run_frame_scripts(context);
     run_frame_script_cleanup(context);
+    context.orphan_manager.clear_stage_dirty();
+    let scripts_us = t_scripts.elapsed().as_micros() as u64;
 
     *context.frame_phase = FramePhase::Exit;
     broadcast_frame_exited(context);
@@ -109,6 +118,12 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     // This performs special handling of clips which became orphaned as
     // a result of a RemoveObject tag - see `cleanup_dead_orphans` for details.
     context.orphan_manager.cleanup_dead_orphans(context.gc());
+    crate::aola_h5_pet::record_frame_phases(
+        enter_us,
+        construct_us,
+        scripts_us,
+        context.orphan_manager.len(),
+    );
 
     *context.frame_phase = FramePhase::Idle;
 }
@@ -134,6 +149,7 @@ pub fn run_inner_goto_frame<'gc>(
         return;
     }
 
+    let t_goto = std::time::Instant::now();
     let stage = context.stage;
     let old_phase = *context.frame_phase;
 
@@ -147,18 +163,39 @@ pub fn run_inner_goto_frame<'gc>(
 
     // Note - we do *not* call `enter_frame` or dispatch an `enterFrame` event
 
+    let need_full_walk = context.orphan_manager.take_stage_dirty();
+    let pending_clips = if need_full_walk {
+        Vec::new()
+    } else {
+        context.orphan_manager.take_pending_goto_clips()
+    };
+
     *context.frame_phase = FramePhase::Construct;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.construct_frame(context);
-    });
-    stage.construct_frame(context);
+    if need_full_walk {
+        OrphanManager::each_orphan_obj(context, |orphan, context| {
+            orphan.construct_frame(context);
+        });
+        stage.construct_frame(context);
+    } else {
+        for &dobj in &pending_clips {
+            dobj.construct_frame(context);
+        }
+        initial_clip.construct_frame(context);
+    }
     broadcast_frame_constructed(context);
 
     *context.frame_phase = FramePhase::FrameScripts;
-    stage.run_frame_scripts(context);
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.run_frame_scripts(context);
-    });
+    if need_full_walk {
+        stage.run_frame_scripts(context);
+        OrphanManager::each_orphan_obj(context, |orphan, context| {
+            orphan.run_frame_scripts(context);
+        });
+    } else {
+        initial_clip.run_frame_scripts(context);
+        for &dobj in &pending_clips {
+            dobj.run_frame_scripts(context);
+        }
+    }
 
     for child in removed_frame_scripts {
         child.run_frame_scripts(context);
@@ -167,14 +204,15 @@ pub fn run_inner_goto_frame<'gc>(
     *context.frame_phase = FramePhase::Exit;
     broadcast_frame_exited(context);
 
-    // We cannot easily remove dead `GcWeak` instances from the orphan list
-    // inside `each_orphan_movie`, since the callback may modify the orphan list.
-    // Instead, we do one cleanup at the end of the frame.
-    // This performs special handling of clips which became orphaned as
-    // a result of a RemoveObject tag - see `cleanup_dead_orphans` for details.
-    context.orphan_manager.cleanup_dead_orphans(context.gc());
+    // Only scan the full orphan list inside an inner goto if a timeline RemoveObject
+    // actually created a non-script orphan; otherwise defer dead-weak cleanup to
+    // the end of `run_all_phases_avm2`.
+    if context.orphan_manager.has_timeline_orphan() {
+        context.orphan_manager.cleanup_dead_orphans(context.gc());
+    }
 
     *context.frame_phase = old_phase;
+    crate::aola_h5_pet::record_inner_goto_us(t_goto.elapsed().as_micros() as u64);
 }
 
 /// Broadcast a `enterFrame` event to all `DisplayObject`s.
@@ -225,10 +263,12 @@ pub fn catchup_display_object_to_frame<'gc>(
     match *context.frame_phase {
         FramePhase::Enter => {
             dobj.enter_frame(context);
+            context.orphan_manager.mark_clip_dirty(dobj);
         }
         FramePhase::Construct | FramePhase::FrameScripts | FramePhase::Exit | FramePhase::Idle => {
             dobj.enter_frame(context);
             dobj.construct_frame(context);
+            context.orphan_manager.mark_clip_dirty(dobj);
         }
     }
 }

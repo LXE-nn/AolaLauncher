@@ -25,9 +25,18 @@ pub fn metadata() {
 }
 
 pub fn presented(window: &Window) {
+    thread_local! {
+        static LAST_PRESENT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = Instant::now();
+    if let Some(prev) = LAST_PRESENT.with(|c| c.replace(Some(now))) {
+        ruffle_core::aola_telemetry::record_frame_interval_us(
+            now.saturating_duration_since(prev).as_micros() as u64,
+        );
+    }
+
     SAMPLE.with_borrow_mut(|state| {
         let Some(sample) = state else { return };
-        let now = Instant::now();
         let first = *sample.first.get_or_insert_with(|| {
             sample.first_unix_us = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default().as_micros();

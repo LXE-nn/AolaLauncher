@@ -42,6 +42,7 @@ pub struct GuiController {
     repaint_after: Duration,
     surface: wgpu::Surface<'static>,
     surface_format: wgpu::TextureFormat,
+    present_mode: wgpu::PresentMode,
     movie_view_renderer: Arc<MovieViewRenderer>,
     // Note that `window.get_inner_size` can change at any point on x11, even between two lines of code.
     // Use this instead.
@@ -95,7 +96,8 @@ impl GuiController {
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Bgra8Unorm,
         ];
-        let supported_formats = surface.get_capabilities(&descriptors.adapter).formats;
+        let caps = surface.get_capabilities(&descriptors.adapter);
+        let supported_formats = caps.formats;
         let surface_format = preferred_formats
             .iter()
             .find(|format| supported_formats.contains(format))
@@ -106,7 +108,21 @@ impl GuiController {
                     .copied()
                     .expect("At least one format should be supported")
             });
-        tracing::info!("Using surface format {:?}", surface_format);
+        // Secondary windows (F1 control panel / mod workshop) share the main event loop & GPU queue.
+        // Using blocking Fifo VSync on the secondary window stalls the main game window on every scroll/redraw.
+        // Prefer non-blocking Mailbox/Immediate for secondary windows while keeping main window default.
+        let present_mode = if shared.is_some() {
+            if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                wgpu::PresentMode::Immediate
+            } else {
+                wgpu::PresentMode::Fifo
+            }
+        } else {
+            wgpu::PresentMode::default()
+        };
+        tracing::info!("Using surface format {:?} present_mode {:?}", surface_format, present_mode);
         let size = window.inner_size();
         surface.configure(
             device,
@@ -116,7 +132,7 @@ impl GuiController {
                 color_space: wgpu::SurfaceColorSpace::Auto,
                 width: size.width,
                 height: size.height,
-                present_mode: Default::default(),
+                present_mode,
                 desired_maximum_frame_latency: 2,
                 alpha_mode: Default::default(),
                 view_formats: Default::default(),
@@ -194,6 +210,7 @@ impl GuiController {
             repaint_after: Duration::ZERO,
             surface,
             surface_format,
+            present_mode,
             movie_view_renderer,
             size,
             appearance_window: false,
@@ -246,7 +263,7 @@ impl GuiController {
                 color_space: wgpu::SurfaceColorSpace::Auto,
                 width: self.size.width,
                 height: self.size.height,
-                present_mode: Default::default(),
+                present_mode: self.present_mode,
                 desired_maximum_frame_latency: 2,
                 alpha_mode: Default::default(),
                 view_formats: Default::default(),

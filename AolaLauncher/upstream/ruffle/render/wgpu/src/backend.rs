@@ -843,7 +843,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             extent,
         );
 
-        let sr_hd = if crate::aola_sr::is_enabled()
+        let sr_hd = if !crate::aola_sr::is_in_battle()
+            && crate::aola_sr::is_enabled()
             && extent.width >= 24
             && extent.height >= 24
             && extent.width <= 128

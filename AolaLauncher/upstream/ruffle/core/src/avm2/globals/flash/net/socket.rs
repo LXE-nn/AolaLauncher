@@ -236,7 +236,7 @@ pub fn flush<'gc>(
         let data = buffer.drain(..len).collect::<Vec<_>>();
 
         tracing::info!("[D] AS3 Socket.flush len={}", len);
-        tracing::info!(target: "aola_transport", "flush handle={:?} bytes={}", handle, len);
+        tracing::debug!(target: "aola_transport", "flush handle={:?} bytes={}", handle, len);
         sockets.send(handle, data)
     }
 

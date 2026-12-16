@@ -217,6 +217,7 @@ pub struct MovieClipData<'gc> {
 
     flags: Cell<MovieClipFlags>,
     aola_non_attack_skill: Cell<bool>,
+    aola_ultimate: Cell<bool>,
     clip_event_flags: Cell<ClipEventFlag>,
 
     has_pending_script: Cell<bool>,
@@ -260,6 +261,7 @@ impl<'gc> MovieClipData<'gc> {
             clip_event_flags: Cell::new(ClipEventFlag::empty()),
             flags: Cell::new(MovieClipFlags::empty()),
             aola_non_attack_skill: Cell::new(false),
+            aola_ultimate: Cell::new(false),
             drawing: OnceCell::new(),
             avm2_enabled: Cell::new(true),
             avm2_use_hand_cursor: Cell::new(true),
@@ -298,6 +300,16 @@ impl<'gc> MovieClip<'gc> {
         if self.0.aola_non_attack_skill.replace(casting) != casting {
             self.invalidate_cached_bitmap();
         }
+    }
+
+    pub(crate) fn set_aola_ultimate(self, event: bool) {
+        if self.0.aola_ultimate.replace(event) != event {
+            self.invalidate_cached_bitmap();
+        }
+    }
+
+    pub(crate) fn aola_ultimate(self) -> bool {
+        self.0.aola_ultimate.get()
     }
 
     pub(crate) fn aola_non_attack_skill(self) -> bool {
@@ -2624,20 +2636,21 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                 && let Some(obj) = self.object2()
             {
                 use crate::avm2::object::TObject as _;
+                use crate::string::WStr;
                 let cname = obj.instance_class().name();
-                if cname.local_name().to_utf8_lossy() == "BitmapMovieClip"
+                if cname.local_name() == WStr::from_units(b"BitmapMovieClip")
                     && cname
                         .namespace()
                         .as_uri_opt()
-                        .is_some_and(|ns| ns.to_utf8_lossy() == "mmo.common.bitmapmovie")
+                        .is_some_and(|ns| ns == WStr::from_units(b"mmo.common.bitmapmovie"))
                     && let Some(parent_obj) = self.parent().and_then(|p| p.object2())
                 {
                     let pname = parent_obj.instance_class().name();
-                    if pname.local_name().to_utf8_lossy() == "MCPetContainer"
+                    if pname.local_name() == WStr::from_units(b"MCPetContainer")
                         && pname
                             .namespace()
                             .as_uri_opt()
-                            .is_some_and(|ns| ns.to_utf8_lossy() == "mmo.petfightnew.common")
+                            .is_some_and(|ns| ns == WStr::from_units(b"mmo.petfightnew.common"))
                     {
                         let bmc = crate::avm2::Object::from(obj);
                         let mut is_playing_bmc = true;
@@ -2645,17 +2658,16 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                         let mut is_disposed = false;
                         for (local, _, prop) in bmc.vtable().resolved_traits().iter() {
                             if let crate::avm2::property::Property::Slot { slot_id } = *prop {
-                                let key = local.to_utf8_lossy();
-                                if key == "_isPlaying" {
+                                if local == WStr::from_units(b"_isPlaying") {
                                     is_playing_bmc = matches!(
                                         bmc.get_slot(slot_id),
                                         crate::avm2::Value::Bool(true)
                                     );
-                                } else if key == "_totalFrames" {
+                                } else if local == WStr::from_units(b"_totalFrames") {
                                     if let crate::avm2::Value::Integer(n) = bmc.get_slot(slot_id) {
                                         total_frames = n;
                                     }
-                                } else if key == "_isDisposed" {
+                                } else if local == WStr::from_units(b"_isDisposed") {
                                     is_disposed = matches!(
                                         bmc.get_slot(slot_id),
                                         crate::avm2::Value::Bool(true)
@@ -2669,13 +2681,12 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                             let mut frame_is_stand = false;
                             for (local, _, prop) in parent.vtable().resolved_traits().iter() {
                                 if let crate::avm2::property::Property::Slot { slot_id } = *prop {
-                                    let key = local.to_utf8_lossy();
-                                    if key == "_isAttack" {
+                                    if local == WStr::from_units(b"_isAttack") {
                                         is_attack = matches!(
                                             parent.get_slot(slot_id),
                                             crate::avm2::Value::Bool(true)
                                         );
-                                    } else if key == "_currentFrame" {
+                                    } else if local == WStr::from_units(b"_currentFrame") {
                                         frame_is_stand = matches!(
                                             parent.get_slot(slot_id),
                                             crate::avm2::Value::Integer(1)
@@ -2711,6 +2722,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                     && self.current_frame() < self.header_frames()
                     && let Some(obj) = self.object2()
                 {
+                    let t_mc_skip = std::time::Instant::now();
                     use crate::avm2::object::TObject as _;
                     let local_name = obj.instance_class().name().local_name();
                     let local = local_name.to_utf8_lossy();
@@ -2781,6 +2793,10 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                             );
                         }
                     }
+                    crate::aola_h5_pet::record_mc_skip_us(
+                        t_mc_skip.elapsed().as_micros() as u64,
+                        fast_forwarded,
+                    );
                 }
                 if !fast_forwarded {
                     self.run_frame_internal(context, true, true, true);

@@ -70,7 +70,9 @@ impl Default for PluginHost {
             ruffle_core::aola_h5_pet::is_mod_enabled(),
         );
         host.register(Box::new(WorldMapPlugin::default()), true);
+        host.register(Box::new(AllActivitiesPlugin::default()), true);
         host.register(Box::new(TeamPresetPlugin::default()), true);
+        host.register(Box::new(CritStatsPlugin::default()), true);
         host
     }
 }
@@ -122,6 +124,19 @@ struct WorldMapPlugin {
     status: String,
     /// 0 = all, 1 = hidden/delisted (`cansearch="false"`), 2 = searchable current maps
     filter: u8,
+    region_filter: String,
+    only_favorites: bool,
+    favorites_loaded: bool,
+    favorites: std::collections::BTreeSet<String>,
+}
+
+impl WorldMapPlugin {
+    fn ensure_favorites_loaded(&mut self) {
+        if !self.favorites_loaded {
+            self.favorites_loaded = true;
+            self.favorites = ruffle_core::aola_packet_tap::load_favorite_scenes();
+        }
+    }
 }
 
 impl AolaPlugin for WorldMapPlugin {
@@ -129,9 +144,9 @@ impl AolaPlugin for WorldMapPlugin {
         PluginManifest {
             id: "xingqi.world_map".to_string(),
             name: "全地图传送".to_string(),
-            version: "1.1.0".to_string(),
+            version: "1.2.0".to_string(),
             api_version: PLUGIN_API_VERSION,
-            description: "自动解析官方 config.xml 收录 2000+ 历史及当前场景，支持搜索与自定义 key 直达。".to_string(),
+            description: "自动解析官方 config.xml 收录 2000+ 历史及当前场景，支持按星系区域筛选、收藏置顶与自定义 key 直达。".to_string(),
             permissions: vec![Permission::BattleReadOnly],
         }
     }
@@ -144,10 +159,21 @@ impl AolaPlugin for WorldMapPlugin {
     }
 
     fn render_panel(&mut self, ui: &mut egui::Ui) {
+        self.ensure_favorites_loaded();
         let ready = ruffle_core::aola_packet_tap::is_scene_manager_ready();
         let scenes = ruffle_core::aola_packet_tap::list_known_scenes();
         let total_count = scenes.len();
         let hidden_count = scenes.iter().filter(|s| s.hidden).count();
+
+        let mut region_counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut unassigned_count = 0usize;
+        for s in &scenes {
+            if s.region.is_empty() {
+                unassigned_count += 1;
+            } else {
+                *region_counts.entry(s.region.clone()).or_insert(0) += 1;
+            }
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.heading("全地图传送");
@@ -156,17 +182,16 @@ impl AolaPlugin for WorldMapPlugin {
             } else {
                 ui.weak("○ 请先登录进入游戏主场景");
             }
-            ui.weak(format!("· 共 {total_count} 张官方地图（隐藏/老图 {hidden_count} 张）"));
+            ui.weak(format!(
+                "· 共 {total_count} 张官方地图（隐藏/老图 {hidden_count} 张 · 收藏 {} 张）",
+                self.favorites.len()
+            ));
         });
         ui.add_space(6.0);
 
         ui.horizontal_wrapped(|ui| {
             ui.label("直达场景 Key：");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.custom_key)
-                    .desired_width(180.0)
-                    .hint_text("如 aolatree / happyark"),
-            );
+            ui.add(egui::TextEdit::singleline(&mut self.custom_key).desired_width(180.0));
             if ui
                 .add_enabled(
                     ready && !self.custom_key.trim().is_empty(),
@@ -184,14 +209,43 @@ impl AolaPlugin for WorldMapPlugin {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.label("搜索地图：");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(200.0)
-                    .hint_text("输入中文地图名或场景 key"),
-            );
+            ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(170.0));
             ui.selectable_value(&mut self.filter, 0, "全部");
             ui.selectable_value(&mut self.filter, 1, "隐藏/老图");
             ui.selectable_value(&mut self.filter, 2, "现行地图");
+            if ui
+                .selectable_label(self.only_favorites, "★ 仅看收藏")
+                .clicked()
+            {
+                self.only_favorites = !self.only_favorites;
+            }
+            let selected_region_label = if self.region_filter.is_empty() {
+                "全部区域".to_string()
+            } else if self.region_filter == "__unassigned__" {
+                "其他/未分区".to_string()
+            } else {
+                self.region_filter.clone()
+            };
+            egui::ComboBox::from_id_salt("world-map-region-filter")
+                .selected_text(selected_region_label)
+                .width(135.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.region_filter, String::new(), "全部区域");
+                    for (reg, cnt) in &region_counts {
+                        ui.selectable_value(
+                            &mut self.region_filter,
+                            reg.clone(),
+                            format!("{reg} ({cnt})"),
+                        );
+                    }
+                    if unassigned_count > 0 {
+                        ui.selectable_value(
+                            &mut self.region_filter,
+                            "__unassigned__".to_string(),
+                            format!("其他/未分区 ({unassigned_count})"),
+                        );
+                    }
+                });
         });
         if !self.status.is_empty() {
             ui.add_space(4.0);
@@ -201,29 +255,60 @@ impl AolaPlugin for WorldMapPlugin {
         ui.separator();
 
         let q = self.search.trim().to_ascii_lowercase();
-        let filtered: Vec<_> = scenes
+        let mut filtered: Vec<_> = scenes
             .into_iter()
+            .filter(|s| !self.only_favorites || self.favorites.contains(&s.key))
             .filter(|s| match self.filter {
                 1 => s.hidden,
                 2 => !s.hidden,
                 _ => true,
             })
             .filter(|s| {
+                if self.region_filter.is_empty() {
+                    true
+                } else if self.region_filter == "__unassigned__" {
+                    s.region.is_empty()
+                } else {
+                    s.region == self.region_filter
+                }
+            })
+            .filter(|s| {
                 q.is_empty()
                     || s.key.to_ascii_lowercase().contains(&q)
                     || s.label.to_ascii_lowercase().contains(&q)
+                    || s.region.to_ascii_lowercase().contains(&q)
             })
             .collect();
 
-        ui.weak(format!("匹配结果：{} 张", filtered.len()));
+        filtered.sort_by(|a, b| {
+            let fa = self.favorites.contains(&a.key);
+            let fb = self.favorites.contains(&b.key);
+            fb.cmp(&fa).then_with(|| a.key.cmp(&b.key))
+        });
+
+        ui.weak(format!("匹配结果：{} 张（收藏自动置顶）", filtered.len()));
         ui.add_space(4.0);
 
+        let mut toggled_fav: Option<String> = None;
         egui::ScrollArea::vertical()
             .id_salt("world-map-scene-list")
-            .max_height(360.0)
+            .max_height(350.0)
             .show_rows(ui, 26.0, filtered.len(), |ui, row_range| {
                 for entry in &filtered[row_range] {
+                    let is_fav = self.favorites.contains(&entry.key);
                     ui.horizontal(|ui| {
+                        let star_text = if is_fav {
+                            egui::RichText::new("★").color(egui::Color32::from_rgb(255, 210, 80))
+                        } else {
+                            egui::RichText::new("☆").weak()
+                        };
+                        if ui
+                            .add(egui::Button::new(star_text).frame(false))
+                            .on_hover_text(if is_fav { "取消收藏" } else { "收藏并置顶" })
+                            .clicked()
+                        {
+                            toggled_fav = Some(entry.key.clone());
+                        }
                         let title = if entry.label.is_empty() {
                             entry.key.clone()
                         } else {
@@ -231,6 +316,12 @@ impl AolaPlugin for WorldMapPlugin {
                         };
                         if entry.hidden {
                             ui.colored_label(egui::Color32::from_rgb(245, 200, 120), "[老图]");
+                        }
+                        if !entry.region.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(130, 195, 240),
+                                format!("[{}]", entry.region),
+                            );
                         }
                         ui.label(&title);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -247,6 +338,351 @@ impl AolaPlugin for WorldMapPlugin {
                     });
                 }
             });
+
+        if let Some(key) = toggled_fav {
+            if !self.favorites.remove(&key) {
+                self.favorites.insert(key);
+            }
+            ruffle_core::aola_packet_tap::save_favorite_scenes(&self.favorites);
+        }
+    }
+}
+
+#[derive(Default)]
+struct AllActivitiesPlugin {
+    search: String,
+    custom_file: String,
+    custom_cls: String,
+    custom_data: String,
+    status: String,
+    /// 0 = all, 1 = hidden/timed, 2 = open/regular
+    filter: u8,
+    /// 0 = 全部年份, 1 = 2026, 2 = 2025, 3 = 2024, 4 = 2022-2023, 5 = 2021及更早, 6 = 未知年份
+    year_filter: u8,
+    scene_filter: String,
+    only_favorites: bool,
+    favorites_loaded: bool,
+    favorites: std::collections::BTreeSet<String>,
+}
+
+impl AllActivitiesPlugin {
+    fn ensure_favorites_loaded(&mut self) {
+        if !self.favorites_loaded {
+            self.favorites_loaded = true;
+            self.favorites = ruffle_core::aola_packet_tap::load_favorite_activities();
+        }
+    }
+
+    fn year_filter_label(code: u8) -> &'static str {
+        match code {
+            1 => "2026 年",
+            2 => "2025 年",
+            3 => "2024 年",
+            4 => "2022–2023 年",
+            5 => "2021 年及更早",
+            6 => "未标年份",
+            _ => "全部年份",
+        }
+    }
+
+    fn matches_year(filter: u8, year: u16) -> bool {
+        match filter {
+            1 => year == 2026,
+            2 => year == 2025,
+            3 => year == 2024,
+            4 => (2022..=2023).contains(&year),
+            5 => year > 0 && year <= 2021,
+            6 => year == 0,
+            _ => true,
+        }
+    }
+}
+
+impl AolaPlugin for AllActivitiesPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "xingqi.all_activities".to_string(),
+            name: "全活动".to_string(),
+            version: "1.1.0".to_string(),
+            api_version: PLUGIN_API_VERSION,
+            description: "自动解析官方 sceneitem.xml 收录 1,000+ 活动面板入口，支持按上架年份/场景筛选、收藏置顶及导入扩展活动清单。".to_string(),
+            permissions: vec![Permission::BattleReadOnly],
+        }
+    }
+
+    fn on_battle_snapshot(&mut self, _units: &Value) {}
+    fn on_battle_reset(&mut self) {}
+
+    fn panel_tab_label(&self) -> Option<String> {
+        Some("全活动".to_string())
+    }
+
+    fn render_panel(&mut self, ui: &mut egui::Ui) {
+        self.ensure_favorites_loaded();
+        let panel_ready = ruffle_core::aola_packet_tap::is_panel_helper_ready();
+        let scene_ready = ruffle_core::aola_packet_tap::is_scene_manager_ready();
+        let activities = ruffle_core::aola_packet_tap::list_known_activities();
+        let total = activities.len();
+        let hidden_count = activities.iter().filter(|a| a.hidden).count();
+
+        let mut scene_counts = std::collections::BTreeMap::<String, usize>::new();
+        for a in &activities {
+            if !a.scene.is_empty() {
+                *scene_counts.entry(a.scene.clone()).or_insert(0) += 1;
+            }
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("全活动");
+            if panel_ready {
+                ui.colored_label(egui::Color32::from_rgb(110, 224, 150), "● 面板引擎已就绪");
+            } else {
+                ui.weak("○ 请先登录进入游戏主场景");
+            }
+            if ui.button("消除转圈").clicked() {
+                ruffle_core::aola_packet_tap::request_clear_loading();
+                self.status = "已强制清除当前卡住的加载转圈/遮罩".to_string();
+            }
+            if ui
+                .button("导入活动清单(JSON)")
+                .on_hover_text("导入社区收集的历史下架活动 JSON（支持 title/name、file、cls、scene、data、year、note 字段）")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("活动清单 JSON", &["json"])
+                    .pick_file()
+            {
+                match ruffle_core::aola_packet_tap::import_custom_activities_json(&path) {
+                    Ok(added) => {
+                        self.status = format!("已导入并合并 {added} 条新活动记录");
+                    }
+                    Err(err) => {
+                        self.status = format!("导入失败：{err}");
+                    }
+                }
+            }
+            ui.weak(format!(
+                "· 共 {total} 个活动（隐藏/限时 {hidden_count} · 收藏 {}）",
+                self.favorites.len()
+            ));
+        });
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("搜索活动：");
+            ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(165.0));
+            ui.selectable_value(&mut self.filter, 0, "全部");
+            ui.selectable_value(&mut self.filter, 1, "隐藏/限时");
+            ui.selectable_value(&mut self.filter, 2, "常规活动");
+            if ui
+                .selectable_label(self.only_favorites, "★ 仅看收藏")
+                .clicked()
+            {
+                self.only_favorites = !self.only_favorites;
+            }
+            egui::ComboBox::from_id_salt("all-activities-year-filter")
+                .selected_text(Self::year_filter_label(self.year_filter))
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for code in 0u8..=6u8 {
+                        ui.selectable_value(
+                            &mut self.year_filter,
+                            code,
+                            Self::year_filter_label(code),
+                        );
+                    }
+                });
+            let selected_scene_label = if self.scene_filter.is_empty() {
+                "全部场景".to_string()
+            } else {
+                self.scene_filter.clone()
+            };
+            egui::ComboBox::from_id_salt("all-activities-scene-filter")
+                .selected_text(selected_scene_label)
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.scene_filter, String::new(), "全部场景");
+                    for (sc, cnt) in &scene_counts {
+                        ui.selectable_value(
+                            &mut self.scene_filter,
+                            sc.clone(),
+                            format!("{sc} ({cnt})"),
+                        );
+                    }
+                });
+        });
+
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("自定义直开面板（file / cls）")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("file：");
+                    ui.add(egui::TextEdit::singleline(&mut self.custom_file).desired_width(220.0));
+                    ui.label("cls：");
+                    ui.add(egui::TextEdit::singleline(&mut self.custom_cls).desired_width(220.0));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("参数：");
+                    ui.add(egui::TextEdit::singleline(&mut self.custom_data).desired_width(180.0));
+                    if ui
+                        .add_enabled(
+                            panel_ready
+                                && !self.custom_file.trim().is_empty()
+                                && !self.custom_cls.trim().is_empty(),
+                            egui::Button::new("直接打开"),
+                        )
+                        .clicked()
+                    {
+                        if ruffle_core::aola_packet_tap::queue_open_activity(
+                            self.custom_file.clone(),
+                            self.custom_cls.clone(),
+                            self.custom_data.clone(),
+                        ) {
+                            self.status = format!("已请求打开面板：{}", self.custom_cls.trim());
+                        }
+                    }
+                });
+            });
+
+        if !self.status.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(egui::Color32::from_rgb(130, 210, 255), &self.status);
+        }
+        ui.add_space(4.0);
+        ui.separator();
+
+        if total == 0 {
+            ui.add_space(8.0);
+            ui.weak("尚未收录活动清单：登录进入游戏主场景后会自动解析官方 sceneitem.xml（1,000+ 活动），也可点击上方“导入活动清单(JSON)”。");
+            return;
+        }
+
+        let q = self.search.trim().to_ascii_lowercase();
+        let mut filtered: Vec<_> = activities
+            .into_iter()
+            .filter(|a| {
+                if !self.only_favorites {
+                    return true;
+                }
+                let fk = ruffle_core::aola_packet_tap::activity_fav_key(&a.file, &a.cls);
+                self.favorites.contains(&fk)
+            })
+            .filter(|a| match self.filter {
+                1 => a.hidden,
+                2 => !a.hidden,
+                _ => true,
+            })
+            .filter(|a| Self::matches_year(self.year_filter, a.year))
+            .filter(|a| self.scene_filter.is_empty() || a.scene == self.scene_filter)
+            .filter(|a| {
+                q.is_empty()
+                    || a.title.to_ascii_lowercase().contains(&q)
+                    || a.scene.to_ascii_lowercase().contains(&q)
+                    || a.file.to_ascii_lowercase().contains(&q)
+                    || a.cls.to_ascii_lowercase().contains(&q)
+                    || a.note.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
+        filtered.sort_by(|a, b| {
+            let fa = self
+                .favorites
+                .contains(&ruffle_core::aola_packet_tap::activity_fav_key(&a.file, &a.cls));
+            let fb = self
+                .favorites
+                .contains(&ruffle_core::aola_packet_tap::activity_fav_key(&b.file, &b.cls));
+            fb.cmp(&fa)
+                .then_with(|| b.year.cmp(&a.year))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+
+        ui.weak(format!("匹配结果：{} 个（收藏自动置顶）", filtered.len()));
+        ui.add_space(4.0);
+
+        let mut toggled_fav: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("all-activities-list")
+            .max_height(340.0)
+            .show_rows(ui, 28.0, filtered.len(), |ui, row_range| {
+                for entry in &filtered[row_range] {
+                    let fk =
+                        ruffle_core::aola_packet_tap::activity_fav_key(&entry.file, &entry.cls);
+                    let is_fav = self.favorites.contains(&fk);
+                    ui.horizontal(|ui| {
+                        let star_text = if is_fav {
+                            egui::RichText::new("★").color(egui::Color32::from_rgb(255, 210, 80))
+                        } else {
+                            egui::RichText::new("☆").weak()
+                        };
+                        if ui
+                            .add(egui::Button::new(star_text).frame(false))
+                            .on_hover_text(if is_fav { "取消收藏" } else { "收藏并置顶" })
+                            .clicked()
+                        {
+                            toggled_fav = Some(fk);
+                        }
+                        if entry.year > 0 {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(140, 200, 245),
+                                format!("[{}]", entry.year),
+                            );
+                        }
+                        if entry.hidden {
+                            ui.colored_label(egui::Color32::from_rgb(245, 200, 120), "[隐藏]");
+                        }
+                        if !entry.note.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(160, 230, 175),
+                                format!("[{}]", entry.note),
+                            );
+                        }
+                        let resp = ui.label(&entry.title);
+                        if !entry.scene.is_empty() {
+                            ui.weak(format!("({})", entry.scene));
+                        }
+                        resp.on_hover_text(format!(
+                            "文件：{}\n类名：{}{}",
+                            entry.file,
+                            entry.cls,
+                            if entry.date_range.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n时间：{}", entry.date_range)
+                            }
+                        ));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(panel_ready, egui::Button::new("打开面板"))
+                                .clicked()
+                            {
+                                ruffle_core::aola_packet_tap::queue_open_activity(
+                                    entry.file.clone(),
+                                    entry.cls.clone(),
+                                    entry.show_panel_data.clone(),
+                                );
+                                self.status = format!("已请求打开活动：{}", entry.title);
+                            }
+                            if !entry.scene.is_empty()
+                                && ui
+                                    .add_enabled(scene_ready, egui::Button::new("去场景"))
+                                    .clicked()
+                            {
+                                ruffle_core::aola_packet_tap::queue_scene_teleport(
+                                    entry.scene.clone(),
+                                );
+                                self.status = format!("已请求传送至场景：{}", entry.scene);
+                            }
+                        });
+                    });
+                }
+            });
+
+        if let Some(fk) = toggled_fav {
+            if !self.favorites.remove(&fk) {
+                self.favorites.insert(fk);
+            }
+            ruffle_core::aola_packet_tap::save_favorite_activities(&self.favorites);
+        }
     }
 }
 
@@ -546,6 +982,219 @@ impl AolaPlugin for TeamPresetPlugin {
     }
 }
 
+#[derive(Default)]
+struct CritStatsPlugin {
+    /// 0 = by skill, 1 = by target, 2 = recent hits
+    tab: u8,
+    status: String,
+}
+
+impl AolaPlugin for CritStatsPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "xingqi.crit_stats".to_string(),
+            name: "暴击统计".to_string(),
+            version: "1.0.0".to_string(),
+            api_version: PLUGIN_API_VERSION,
+            description: "统计各技能与各目标的攻击次数、暴击次数、理论暴击率区间（95%置信区间），并单独展示上回合技能暴击明细。".to_string(),
+            permissions: vec![Permission::BattleReadOnly],
+        }
+    }
+
+    fn on_battle_snapshot(&mut self, _units: &Value) {}
+    fn on_battle_reset(&mut self) {}
+
+    fn panel_tab_label(&self) -> Option<String> {
+        Some("暴击统计".to_string())
+    }
+
+    fn render_panel(&mut self, ui: &mut egui::Ui) {
+        let snap = ruffle_core::aola_packet_tap::crit_stats_snapshot();
+        let mut cross_battle = snap.cross_battle;
+        let mut enabled = ruffle_core::aola_packet_tap::crit_stats_is_enabled();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("暴击统计");
+            if ui.checkbox(&mut enabled, "开启统计").changed() {
+                ruffle_core::aola_packet_tap::crit_stats_set_enabled(enabled);
+                self.status = if enabled {
+                    "已开启暴击统计（实时记录攻击与暴击）".to_string()
+                } else {
+                    "已暂停暴击统计（战斗期间零协议拦截开销）".to_string()
+                };
+            }
+            if enabled {
+                ui.colored_label(egui::Color32::from_rgb(110, 224, 150), "● 运行中");
+            } else {
+                ui.weak("○ 已关闭");
+            }
+            if ui.checkbox(&mut cross_battle, "跨场累计").changed() {
+                ruffle_core::aola_packet_tap::crit_stats_set_cross_battle(cross_battle);
+            }
+            if ui.button("清空统计").clicked() {
+                ruffle_core::aola_packet_tap::crit_stats_reset();
+                self.status = "已清空暴击统计数据".to_string();
+            }
+            if ui.button("复制报表").clicked() {
+                let report = ruffle_core::aola_packet_tap::crit_stats_format_report(&snap);
+                ui.ctx().copy_text(report);
+                self.status = "已复制暴击统计报表到剪贴板".to_string();
+            }
+            ui.weak(format!("当前回合：T{}", snap.current_turn.max(1)));
+        });
+
+        let (tot_lo, tot_hi) = snap.total.wilson_95_ci();
+        ui.add_space(4.0);
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgba_unmultiplied(24, 34, 52, 140))
+            .corner_radius(egui::CornerRadius::same(8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!(
+                        "总计：{} 暴击 / {} 攻击",
+                        snap.total.crits, snap.total.hits
+                    ));
+                    if snap.total.hits > 0 {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 208, 96),
+                            format!("实测 {:.1}%", snap.total.crit_rate() * 100.0),
+                        );
+                        ui.weak(format!(
+                            "· 理论暴击率估算（95% 区间）：{:.1}% ~ {:.1}%",
+                            tot_lo * 100.0,
+                            tot_hi * 100.0
+                        ));
+                    } else {
+                        ui.weak("（进入战斗并释放攻击技能后自动记录）");
+                    }
+                });
+            });
+
+        // Last turn & current turn dedicated highlight card
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgba_unmultiplied(32, 26, 48, 145))
+            .corner_radius(egui::CornerRadius::same(8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if snap.last_turn_number > 0 {
+                        ui.strong(format!("上回合明细（T{}）：", snap.last_turn_number));
+                    } else {
+                        ui.strong("上回合明细：");
+                    }
+                    if snap.last_turn_skills.is_empty() {
+                        ui.weak("暂无上回合攻击记录");
+                    } else {
+                        for (i, (sk, c)) in snap.last_turn_skills.iter().enumerate() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(160, 225, 255),
+                                format!(
+                                    "{} {}/{} ({:.1}%)",
+                                    sk,
+                                    c.crits,
+                                    c.hits,
+                                    c.crit_rate() * 100.0
+                                ),
+                            );
+                            if i + 1 < snap.last_turn_skills.len() {
+                                ui.weak("·");
+                            }
+                        }
+                    }
+                });
+                if !snap.current_turn_skills.is_empty() {
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(format!("本回合进行中（T{}）：", snap.current_turn.max(1)));
+                        for (i, (sk, c)) in snap.current_turn_skills.iter().enumerate() {
+                            ui.label(format!(
+                                "{} {}/{} ({:.1}%)",
+                                sk,
+                                c.crits,
+                                c.hits,
+                                c.crit_rate() * 100.0
+                            ));
+                            if i + 1 < snap.current_turn_skills.len() {
+                                ui.weak("·");
+                            }
+                        }
+                    });
+                }
+            });
+
+        if !self.status.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(egui::Color32::from_rgb(130, 210, 255), &self.status);
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.tab, 0, format!("按技能 ({})", snap.by_skill.len()));
+            ui.selectable_value(&mut self.tab, 1, format!("按目标 ({})", snap.by_target.len()));
+            ui.selectable_value(&mut self.tab, 2, format!("最近记录 ({})", snap.recent_events.len()));
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .id_salt("crit-stats-table")
+            .max_height(280.0)
+            .show(ui, |ui| {
+                if self.tab == 2 {
+                    if snap.recent_events.is_empty() {
+                        ui.weak("暂无战斗攻击记录。");
+                    } else {
+                        for line in &snap.recent_events {
+                            if line.ends_with("暴击") {
+                                ui.colored_label(egui::Color32::from_rgb(255, 200, 90), line);
+                            } else {
+                                ui.label(line);
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                let rows = if self.tab == 0 {
+                    &snap.by_skill
+                } else {
+                    &snap.by_target
+                };
+                if rows.is_empty() {
+                    ui.weak("暂无统计数据，释放攻击技能后会自动显示。");
+                    return;
+                }
+                egui::Grid::new(if self.tab == 0 {
+                    "crit-grid-skill"
+                } else {
+                    "crit-grid-target"
+                })
+                .striped(true)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.strong(if self.tab == 0 { "技能名称" } else { "目标名称" });
+                    ui.strong("攻击次数");
+                    ui.strong("暴击次数");
+                    ui.strong("实测暴击率");
+                    ui.strong("理论暴击率 (95% 区间)");
+                    ui.end_row();
+
+                    for (name, c) in rows {
+                        let (lo, hi) = c.wilson_95_ci();
+                        ui.label(name);
+                        ui.label(c.hits.to_string());
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 205, 90),
+                            c.crits.to_string(),
+                        );
+                        ui.strong(format!("{:.1}%", c.crit_rate() * 100.0));
+                        ui.weak(format!("{:.1}% ~ {:.1}%", lo * 100.0, hi * 100.0));
+                        ui.end_row();
+                    }
+                });
+            });
+    }
+}
+
 pub fn plugins_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|root| PathBuf::from(root).join("AolaLauncherDev/Plugins"))
@@ -602,7 +1251,9 @@ impl ExternalPlugin {
         }
         if id == "xingqi.appearance_mod"
             || id == "xingqi.world_map"
+            || id == "xingqi.all_activities"
             || id == "xingqi.team_presets"
+            || id == "xingqi.crit_stats"
         {
             return Err("该编号留给星启内置插件".into());
         }

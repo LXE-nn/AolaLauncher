@@ -507,17 +507,23 @@ impl<'gc> TDisplayObject<'gc> for Bitmap<'gc> {
                     if align_bottom && resource_key.starts_with("custom:")
                         && let Some((side, _)) = anim_name.split_once('_')
                     {
-                        let cast_action = format!("{side}_cast");
-                        if crate::aola_local_appearance::action(&resource_key, &cast_action).is_some() {
-                            let mut node = self.parent();
-                            for _ in 0..8 {
-                                let Some(parent) = node else { break; };
-                                if parent.as_movie_clip().is_some_and(|clip| clip.aola_non_attack_skill()) {
-                                    anim_name = cast_action;
+                        let mut node = self.parent();
+                        for _ in 0..8 {
+                            let Some(parent) = node else { break; };
+                            if let Some(clip) = parent.as_movie_clip() {
+                                if clip.aola_ultimate() {
+                                    anim_name = format!("{side}_special");
                                     break;
                                 }
-                                node = parent.parent();
+                                if clip.aola_non_attack_skill() {
+                                    let cast = format!("{side}_cast");
+                                    if crate::aola_local_appearance::action(&resource_key, &cast).is_some() {
+                                        anim_name = cast;
+                                    }
+                                    break;
+                                }
                             }
+                            node = parent.parent();
                         }
                     }
                     let t_spine = std::time::Instant::now();

@@ -936,7 +936,8 @@ pub fn draw<'gc>(
         // Do this last, so that we only call `overwrite_cpu_pixels_from_gpu`
         // if we're actually going to draw something.
         let quality = activation.context.stage.quality();
-        match operations::draw(
+        let t_draw = std::time::Instant::now();
+        let draw_res = operations::draw(
             activation.context,
             bitmap_data,
             source,
@@ -945,7 +946,9 @@ pub fn draw<'gc>(
             blend_mode,
             clip_rect,
             quality,
-        ) {
+        );
+        crate::aola_h5_pet::record_bmd_draw_us(t_draw.elapsed().as_micros() as u64);
+        match draw_res {
             Ok(()) => {}
             Err(BitmapDataDrawError::Unimplemented) => {
                 return Err("Render backend does not support BitmapData.draw".into());

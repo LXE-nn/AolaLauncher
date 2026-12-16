@@ -2343,9 +2343,17 @@ impl SpineAsset {
         // and return None for 1-2 frames so the main thread NEVER freezes decoding a 4K PNG.
         let rgba = atlas_page.ready_rgba.lock().ok()?.take();
         let Some(rgba) = rgba else {
+            const MAX_CONCURRENT_SPINE_DECODES: u64 = 4;
+            static ACTIVE_DECODES: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            if ACTIVE_DECODES.load(Ordering::Relaxed) >= MAX_CONCURRENT_SPINE_DECODES {
+                return None;
+            }
             if !atlas_page.decoding.swap(true, Ordering::AcqRel) {
+                ACTIVE_DECODES.fetch_add(1, Ordering::AcqRel);
+                crate::aola_telemetry::inc_bg_decodes();
                 let asset = Arc::clone(self);
-                std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name("aola-spine-decode".to_string())
                     .spawn(move || {
                         if let Some(p) = asset.pages.get(page) {
@@ -2356,8 +2364,14 @@ impl SpineAsset {
                             }
                             p.decoding.store(false, Ordering::Release);
                         }
-                    })
-                    .ok();
+                        ACTIVE_DECODES.fetch_sub(1, Ordering::AcqRel);
+                        crate::aola_telemetry::dec_bg_decodes();
+                    });
+                if spawned.is_err() {
+                    atlas_page.decoding.store(false, Ordering::Release);
+                    ACTIVE_DECODES.fetch_sub(1, Ordering::AcqRel);
+                    crate::aola_telemetry::dec_bg_decodes();
+                }
             }
             return None;
         };
@@ -2442,7 +2456,6 @@ impl SpineAsset {
         if custom_action && let Some((k,a))=crate::aola_local_appearance::rear_asset(key,anim_name){
             return a.render(&k,instance_id,anim_name,frame_idx,target_bounds,align_bottom,stage_matrix,base_transform,renderer,commands);
         }
-        if custom_action{crate::aola_local_appearance::observe_cutin(key,anim_name);}
         let local_clip = crate::aola_local_appearance::action(key, anim_name);
         let clip_name = local_clip.as_deref().unwrap_or(anim_name);
         let anim = self.animations.get(clip_name).or_else(|| {
@@ -2566,10 +2579,8 @@ impl SpineAsset {
             } else {
                 raw_scale.clamp(0.05, 1.50)
             };
-            let cx = if align_bottom {
-                // Anchor battle pets near Spine's canonical ground origin x=0 (blended slightly
-                // with idle center only if origin is far outside bounds) so asymmetric wings/auras
-                // never shift the pet's horizontal hit position.
+            let cx = if align_bottom && key.starts_with("custom:") {
+                // Anchor custom battle packs near Spine's ground origin x=0 when it lies inside bounds.
                 let anchor_x = if sx0 <= 0.0 && sx1 >= 0.0 {
                     0.0
                 } else {
@@ -2577,6 +2588,9 @@ impl SpineAsset {
                 };
                 tx0 + tw * 0.5 - anchor_x * scale
             } else {
+                // Official Baotian H5 Spine pets place their main bone around x=+300 (not x=0),
+                // so wide bosses (e.g. 5627 真理之后) whose left edge crosses x=0 must still align
+                // by their bounding-box center rather than snapping to x=0 (+174px shift).
                 tx0 + tw * 0.5 - (sx0 + sw * 0.5) * scale
             };
             let cy = if align_bottom {
@@ -3231,8 +3245,49 @@ const MAX_REGISTRY_ENTRIES: usize = 64;
 static REGISTRY_TICK: AtomicU64 = AtomicU64::new(0);
 static REGISTRY: OnceLock<Mutex<HashMap<String, (u64, Arc<SpineAsset>)>>> = OnceLock::new();
 
-/// Evicts idle Spine GPU atlas textures, unconsumed decoded RGBA buffers, and
-/// (when `aggressive`) trims the Spine asset registry to the 32 most recently used entries.
+static EVICTED_KEYS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn evicted_keys_queue() -> &'static Mutex<Vec<String>> {
+    EVICTED_KEYS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn take_evicted_keys() -> Vec<String> {
+    evicted_keys_queue()
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+impl SpineAsset {
+    pub fn drop_unconsumed_rgba(&self) -> usize {
+        let mut freed = 0usize;
+        for p in &self.pages {
+            if !p.decoding.load(Ordering::Acquire)
+                && let Ok(mut guard) = p.ready_rgba.try_lock()
+                && let Some(buf) = guard.take()
+            {
+                freed = freed.saturating_add(buf.len());
+            }
+        }
+        freed
+    }
+
+    pub fn rgba_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for p in &self.pages {
+            if let Ok(guard) = p.ready_rgba.try_lock()
+                && let Some(buf) = guard.as_ref()
+            {
+                total = total.saturating_add(buf.len());
+            }
+        }
+        total
+    }
+}
+
+/// Evicts idle Spine GPU atlas textures, unconsumed decoded RGBA buffers (both in
+/// the standard Spine registry and in local custom `PACKS`), and (when `aggressive`)
+/// trims the Spine asset registry to the 32 most recently used entries.
 pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
     let now = Instant::now();
     let gpu_expiry = if aggressive {
@@ -3240,23 +3295,22 @@ pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
     } else {
         Duration::from_secs(30)
     };
-    let evicted_gpu = SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
+    let (evicted_gpu, remaining_gpu) = SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
         let before = map.len();
         map.retain(|_, e| now.duration_since(e.last_used) < gpu_expiry);
-        before.saturating_sub(map.len())
+        (before.saturating_sub(map.len()), map.len())
     });
 
     let mut evicted_assets = 0usize;
+    let mut newly_evicted = Vec::new();
+    let mut remaining_assets = 0usize;
+    let mut remaining_rgba_bytes = 0usize;
     if let Ok(mut map) = registry().lock() {
         let cur_tick = REGISTRY_TICK.load(Ordering::Relaxed);
         // Drop any unconsumed decoded RGBA buffers on assets not used very recently.
         for (lu, asset) in map.values() {
             if aggressive || cur_tick.saturating_sub(*lu) > 24 {
-                for p in &asset.pages {
-                    if let Ok(mut guard) = p.ready_rgba.try_lock() {
-                        *guard = None;
-                    }
-                }
+                asset.drop_unconsumed_rgba();
             }
         }
         let target_cap = if aggressive { 32 } else { MAX_REGISTRY_ENTRIES };
@@ -3269,9 +3323,25 @@ pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
                 break;
             };
             map.remove(&oldest_k);
+            newly_evicted.push(oldest_k);
             evicted_assets += 1;
         }
+        remaining_assets = map.len();
+        for (_, asset) in map.values() {
+            remaining_rgba_bytes = remaining_rgba_bytes.saturating_add(asset.rgba_bytes());
+        }
     }
+    if !newly_evicted.is_empty()
+        && let Ok(mut q) = evicted_keys_queue().lock()
+    {
+        q.extend(newly_evicted);
+    }
+    crate::aola_telemetry::update_spine_stats(
+        remaining_assets as u64,
+        remaining_gpu as u64,
+        remaining_rgba_bytes as u64,
+    );
+    crate::aola_local_appearance::evict_idle_rgba(aggressive);
     (evicted_gpu, evicted_assets)
 }
 
@@ -3403,43 +3473,159 @@ pub(crate) fn render_mod_peticon<'gc>(
         return false;
     }
     let movie = clip.movie();
-    if crate::aola_h5_pet::parse_plain_peticon_id(movie.url()).is_none()
-        && crate::aola_h5_pet::parse_petfighticon_id(movie.url()).is_none()
-    {
+    let movie_url = movie.url();
+
+    // Fast reject: only pet / peticon / petmovie / fightassets SWFs can carry pet portraits.
+    if !movie_url.contains("/pet") && !movie_url.contains("/fightassets/") {
         return false;
     }
-    let Some(class) = clip.avm2_class() else { return false; };
-    let qualified = class.inner_class_definition().name().local_name();
-    let name = qualified.to_utf8_lossy();
-    let Some((source, variant)) = name.strip_prefix("peticon").and_then(|s| s.split_once('_')) else {
-        return false;
+
+    let mut render_key = |key: &str| -> bool {
+        let effective = effective_registry_key(key);
+        if effective == key && crate::aola_local_appearance::visual(key).is_none() {
+            return false;
+        }
+        let Some((resource, visual)) = get_spine(key) else {
+            return false;
+        };
+        visual.render(
+            &resource,
+            clip.as_ptr() as usize,
+            "0",
+            None,
+            clip.bounds(BoundsMode::Engine),
+            false,
+            context.stage.view_matrix(),
+            context.transform_stack.transform(),
+            context.renderer,
+            &mut context.commands,
+        )
     };
-    if source.is_empty() || !source.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+
+    // 1. Check exported AVM2 MovieClip class name (works for all peticon subdirectories,
+    //    old-era vector `peticon{id}_L`, `PetMovie{id}`, and warehouse vector `pet{id}_1_0`/`1_1`).
+    if let Some(class) = clip.avm2_class() {
+        let qualified = class.inner_class_definition().name().local_name();
+        let name = qualified.to_utf8_lossy();
+
+        // 1a. `peticon{id}_{L|F|S|Half}` (e.g. from `/play/peticon/peticon*.swf`,
+        //     `/play/peticon/large/peticon*.swf`, `/play/peticon/petfighticon/peticon*.swf`)
+        if let Some((source, variant)) = name
+            .strip_prefix("peticon")
+            .or_else(|| name.strip_prefix("PetIcon"))
+            .and_then(|s| s.split_once('_'))
+        {
+            if !source.is_empty() && source.bytes().all(|b| b.is_ascii_digit()) {
+                let family = match variant {
+                    "L" | "l" => Some("petmovie"),
+                    "F" | "f" => Some("roundicon"),
+                    "S" | "s" | "Half" => Some("icon"),
+                    _ => None,
+                };
+                if let Some(family) = family {
+                    return render_key(&format!("{family}:{source}"));
+                }
+            }
+        }
+
+        // 1b. `PetMovie{id}` or `PetMovie{id}_*` (vector petmovie symbol, root or child)
+        if let Some(rest) = name
+            .strip_prefix("PetMovie")
+            .or_else(|| name.strip_prefix("petmovie"))
+        {
+            let digits_end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let source = &rest[..digits_end];
+            if !source.is_empty() {
+                return render_key(&format!("petmovie:{source}"));
+            }
+        }
+
+        // 1c. Old-era vector warehouse/bag portrait loaded from `/play/fightassets/pet{id}.swf`
+        //     or `/play/pet/...` (`pet{id}_1_0`, `pet{id}_1_1`, `pet{id}_L`, `pet{id}`) outside battle.
+        if !crate::aola_telemetry::is_in_battle()
+            && let Some(rest) = name
+                .strip_prefix("pet")
+                .or_else(|| name.strip_prefix("Pet"))
+        {
+            let parts: Vec<&str> = rest.split('_').collect();
+            if parts.len() == 3
+                && !parts[0].is_empty()
+                && parts[0].bytes().all(|b| b.is_ascii_digit())
+                && matches!(parts[1], "1" | "2")
+                && matches!(parts[2], "0" | "1")
+            {
+                return render_key(&format!("petmovie:{}", parts[0]));
+            }
+            if !parts[0].is_empty()
+                && parts[0].bytes().all(|b| b.is_ascii_digit())
+                && (parts.len() == 1 || (parts.len() == 2 && matches!(parts[1], "0" | "1" | "L" | "l")))
+            {
+                return render_key(&format!("petmovie:{}", parts[0]));
+            }
+        }
     }
-    let family = match variant {
-        "L" => "petmovie",
-        "F" => "roundicon",
-        "S" | "Half" => "icon",
-        _ => return false,
-    };
-    let key = format!("{family}:{source}");
-    let effective = effective_registry_key(&key);
-    if effective == key && crate::aola_local_appearance::visual(&key).is_none() {
-        return false;
+
+    // 2. Root-clip URL fallback for `/petmovie{id}` or `/peticon/large/.../peticon{id}` SWFs
+    //    whose root MovieClip is `MainTimeline` without a custom exported class name.
+    if clip.is_root() {
+        let url_source = movie_url
+            .split_once("/petmovie")
+            .map(|(_, r)| r)
+            .or_else(|| {
+                if movie_url.contains("/large/") || movie_url.contains("/newlarge/") {
+                    movie_url.rsplit_once("/peticon").map(|(_, r)| r)
+                } else {
+                    None
+                }
+            });
+        if let Some(rest) = url_source {
+            let digits_end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let source = &rest[..digits_end];
+            if !source.is_empty() && render_key(&format!("petmovie:{source}")) {
+                return true;
+            }
+        }
+
+        // One-time diagnostic if a bound local-appearance pet's root SWF still fell through.
+        if let Some(id_str) = movie_url
+            .rsplit('/')
+            .find_map(|seg| {
+                ["petmovie", "peticon", "pet"]
+                    .iter()
+                    .find_map(|p| seg.strip_prefix(p))
+            })
+            .map(|r| {
+                let end = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
+                &r[..end]
+            })
+            && let Ok(id_num) = id_str.parse::<u32>()
+            && crate::aola_local_appearance::is_bound(id_num)
+        {
+            static SEEN_UNMATCHED: std::sync::LazyLock<
+                std::sync::Mutex<std::collections::HashSet<String>>,
+            > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let cls = clip
+                .avm2_class()
+                .map(|c| c.inner_class_definition().name().local_name().to_utf8_lossy().into_owned())
+                .unwrap_or_else(|| "None".to_string());
+            let sig = format!("{movie_url}|{cls}");
+            if SEEN_UNMATCHED.lock().is_ok_and(|mut s| s.insert(sig)) {
+                tracing::info!(
+                    target: "aola_battle",
+                    pet_id = id_num,
+                    url = %movie_url,
+                    class = %cls,
+                    "bound pet root MovieClip not replaced by render_mod_peticon"
+                );
+            }
+        }
     }
-    let Some((resource, visual)) = get_spine(&key) else { return false; };
-    visual.render(
-        &resource,
-        clip.as_ptr() as usize,
-        "0",
-        None,
-        clip.bounds(BoundsMode::Engine),
-        false,
-        context.stage.view_matrix(), context.transform_stack.transform(),
-        context.renderer,
-        &mut context.commands,
-    )
+
+    false
 }
 
 pub fn has_spine(key: &str) -> bool {
@@ -3497,6 +3683,23 @@ pub fn parse_spine_request(url: &str) -> Option<(String, String, String)> {
 
 /// Maps an AVM2 MovieClip/BitmapData class name to `(registry_key, animation_name, align_bottom, frame_idx)`.
 pub fn resolve_class_binding(class_name: &str) -> Option<(String, String, bool, Option<u32>)> {
+    if let Some((source, variant)) = class_name
+        .strip_prefix("peticon")
+        .or_else(|| class_name.strip_prefix("PetIcon"))
+        .and_then(|s| s.split_once('_'))
+        && !source.is_empty()
+        && source.bytes().all(|b| b.is_ascii_digit())
+    {
+        let family = match variant {
+            "L" | "l" => Some("petmovie"),
+            "F" | "f" => Some("roundicon"),
+            "S" | "s" | "Half" => Some("icon"),
+            _ => None,
+        };
+        if let Some(family) = family {
+            return Some((format!("{family}:{source}"), "0".to_string(), false, None));
+        }
+    }
     if let Some(rest) = class_name.strip_prefix("PetMovie") {
         let end = rest
             .find(|c: char| !c.is_ascii_digit())

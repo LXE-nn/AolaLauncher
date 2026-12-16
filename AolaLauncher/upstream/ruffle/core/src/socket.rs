@@ -162,12 +162,12 @@ impl<'gc> Sockets<'gc> {
                 data.iter().take(200).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
             // We use an unbounded socket, so this should only ever error if the channel is closed
             // (the receiver was dropped)
-            tracing::info!(target: "aola_transport", "enqueue handle={:?} bytes={}", handle, data.len());
+            tracing::debug!(target: "aola_transport", "enqueue handle={:?} bytes={}", handle, data.len());
             crate::aola_packet_tap::record_tx(
                 slotmap::Key::data(&handle).as_ffi() as u32,
                 &data,
             );
-            tracing::info!(target: "aola_transport", "enqueue handle={:?} bytes={}", handle, data.len());
+            tracing::debug!(target: "aola_transport", "enqueue handle={:?} bytes={}", handle, data.len());
             if let Err(e) = sender.borrow().try_send(data) {
                 tracing::error!("Failed to send data to socket: {:?}", e);
             }
@@ -333,7 +333,7 @@ impl<'gc> Sockets<'gc> {
 
                             let available = target.read_buffer().len();
                             Avm2::dispatch_event(activation.context, progress_evt, target.into());
-                            tracing::info!(target: "aola_transport", "socketData returned available_before={} remaining={}", available, target.read_buffer().len());
+                            tracing::debug!(target: "aola_transport", "socketData returned available_before={} remaining={}", available, target.read_buffer().len());
                         }
                         SocketKind::Avm1(target) => {
                             let mut activation = Avm1Activation::from_stub(

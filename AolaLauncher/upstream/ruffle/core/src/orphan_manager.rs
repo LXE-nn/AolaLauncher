@@ -3,6 +3,7 @@
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, DisplayObjectWeak, TDisplayObject};
 use gc_arena::{Collect, Mutation};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 /// The list of 'orphan' objects - these objects have no parent,
@@ -18,9 +19,60 @@ use std::rc::Rc;
 #[collect(no_drop)]
 pub struct OrphanManager<'gc> {
     orphans: Rc<Vec<DisplayObjectWeak<'gc>>>,
+    #[collect(require_static)]
+    orphan_ptrs: HashSet<usize>,
+    #[collect(require_static)]
+    has_timeline_orphan: bool,
+    #[collect(require_static)]
+    stage_needs_full_walk: bool,
+    pending_goto_clips: Vec<DisplayObject<'gc>>,
 }
 
 impl<'gc> OrphanManager<'gc> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.orphans.len()
+    }
+
+    #[inline]
+    pub fn mark_stage_dirty(&mut self) {
+        self.stage_needs_full_walk = true;
+        self.pending_goto_clips.clear();
+    }
+
+    #[inline]
+    pub fn clear_stage_dirty(&mut self) {
+        self.stage_needs_full_walk = false;
+        self.pending_goto_clips.clear();
+    }
+
+    #[inline]
+    pub fn take_stage_dirty(&mut self) -> bool {
+        let was = self.stage_needs_full_walk;
+        self.stage_needs_full_walk = false;
+        if was {
+            self.pending_goto_clips.clear();
+        }
+        was
+    }
+
+    #[inline]
+    pub fn mark_clip_dirty(&mut self, dobj: DisplayObject<'gc>) {
+        if !self.stage_needs_full_walk {
+            self.pending_goto_clips.push(dobj);
+        }
+    }
+
+    #[inline]
+    pub fn take_pending_goto_clips(&mut self) -> Vec<DisplayObject<'gc>> {
+        std::mem::take(&mut self.pending_goto_clips)
+    }
+
+    #[inline]
+    pub fn has_timeline_orphan(&self) -> bool {
+        self.has_timeline_orphan
+    }
+
     fn orphans_mut(&mut self) -> &mut Vec<DisplayObjectWeak<'gc>> {
         Rc::make_mut(&mut self.orphans)
     }
@@ -31,13 +83,11 @@ impl<'gc> OrphanManager<'gc> {
     /// behavior. This should not be called manually - `movie_clip` will
     /// call it when necessary.
     pub fn add_orphan_obj(&mut self, dobj: DisplayObject<'gc>) {
-        // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
-        // so the pointers can't overlap by accident.
-        if self
-            .orphans
-            .iter()
-            .all(|d| !std::ptr::eq(d.as_ptr(), dobj.as_ptr()))
-        {
+        if !dobj.placed_by_avm2_script() {
+            self.has_timeline_orphan = true;
+        }
+        let ptr = dobj.as_ptr() as usize;
+        if self.orphan_ptrs.insert(ptr) {
             self.orphans_mut().push(dobj.downgrade());
         }
     }
@@ -63,32 +113,18 @@ impl<'gc> OrphanManager<'gc> {
     /// that have been garbage collected, or are no longer orphans
     /// (they've since acquired a parent).
     pub fn cleanup_dead_orphans(&mut self, mc: &Mutation<'gc>) {
-        self.orphans_mut().retain(|d| {
-            if let Some(dobj) = valid_orphan(*d, mc) {
-                // All clips that become orphaned (have their parent removed, or start out with no parent)
-                // get added to the orphan list. However, there's a distinction between clips
-                // that are removed from a RemoveObject tag, and clips that are removed from ActionScript.
-                //
-                // Clips removed from a RemoveObject tag only stay on the orphan list until the end
-                // of the frame - this lets them run a framescript (with 'this.parent == null')
-                // before they're removed. After that, they're removed from the orphan list,
-                // and will not be run in any way.
-                //
-                // Clips removed from ActionScript stay on the orphan list, and will be run
-                // indefinitely (if there are no remaining strong references, they will eventually
-                // be garbage collected).
-                //
-                // To detect this, we check 'placed_by_avm2_script'. This flag get set to 'true'
-                // for objects constructed from ActionScript, and for objects moved around
-                // in the timeline (add/remove child, swap depths) by ActionScript. A
-                // RemoveObject tag will only affect objects instantiated by the timeline,
-                // which have not been moved in the displaylist by ActionScript. Therefore,
-                // any orphan we see that has 'placed_by_avm2_script()' should stay on the orphan
-                // list, because it was not removed by a RemoveObject tag.
+        self.has_timeline_orphan = false;
+        let ptrs = &mut self.orphan_ptrs;
+        Rc::make_mut(&mut self.orphans).retain(|d| {
+            let keep = if let Some(dobj) = valid_orphan(*d, mc) {
                 dobj.placed_by_avm2_script()
             } else {
                 false
+            };
+            if !keep {
+                ptrs.remove(&(d.as_ptr() as usize));
             }
+            keep
         });
     }
 }
@@ -97,6 +133,10 @@ impl Default for OrphanManager<'_> {
     fn default() -> Self {
         Self {
             orphans: Rc::new(Vec::new()),
+            orphan_ptrs: HashSet::new(),
+            has_timeline_orphan: false,
+            stage_needs_full_walk: true,
+            pending_goto_clips: Vec::new(),
         }
     }
 }

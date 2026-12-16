@@ -378,6 +378,21 @@ pub fn show_speed_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) 
             }
         }
     });
+    if ui
+        .button("清转圈/提示")
+        .on_hover_text("一键消除卡住的加载转圈与残留悬浮提示框")
+        .clicked()
+    {
+        ruffle_core::aola_packet_tap::request_clear_loading();
+    }
+    if ui
+        .button("释放内存")
+        .on_hover_text("立即回收闲置缓存与贴图并执行工作集换页")
+        .clicked()
+    {
+        crate::aola_memory_governor::request_manual_reclaim();
+        crate::aola_memory_governor::request_manual_ws_trim();
+    }
 }
 
 pub fn set_movie_size(width: f64, height: f64) {

@@ -206,6 +206,7 @@ pub struct Avm2<'gc> {
     pub(crate) aola_scene_manager: Option<Object<'gc>>,
     pub(crate) aola_pet_data_service: Option<Object<'gc>>,
     pub(crate) aola_pet_client: Option<Object<'gc>>,
+    pub(crate) aola_game_domain: Option<Domain<'gc>>,
 }
 
 impl<'gc> Avm2<'gc> {
@@ -261,6 +262,7 @@ impl<'gc> Avm2<'gc> {
             aola_scene_manager: None,
             aola_pet_data_service: None,
             aola_pet_client: None,
+            aola_game_domain: None,
         }
     }
 

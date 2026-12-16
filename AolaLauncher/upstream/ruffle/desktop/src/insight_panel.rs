@@ -317,6 +317,7 @@ pub fn clear() {
             skill_name: settings["skillName"].as_bool().unwrap_or_default(),
             transform_effect: settings["transformEffect"].as_bool().unwrap_or_default(),
             standing_pose: settings["standingPose"].as_bool().unwrap_or_default(),
+            fast_big_bleed: settings["fastBigBleed"].as_bool().unwrap_or_default(),
         })
         .unwrap_or_default();
     ruffle_core::battle_visuals::set_options(options);
@@ -356,6 +357,7 @@ fn save_battle_visuals(options: ruffle_core::battle_visuals::Options) {
             "skillName": options.skill_name,
             "transformEffect": options.transform_effect,
             "standingPose": options.standing_pose,
+            "fastBigBleed": options.fast_big_bleed,
             "customBlocked": custom,
         });
         std::fs::write(path, settings.to_string())
@@ -398,6 +400,7 @@ fn battle_visuals_controls(ui: &mut egui::Ui) {
                     skill_name: false,
                     transform_effect: true,
                     standing_pose: false,
+                    fast_big_bleed: options.fast_big_bleed,
                 };
             }
         });
@@ -438,6 +441,13 @@ fn battle_visuals_controls(ui: &mut egui::Ui) {
         ui.checkbox(&mut options.bg_switch, "屏蔽战斗背景切换");
         ui.checkbox(&mut options.damage, "隐藏伤害显示");
         ui.checkbox(&mut options.skill_name, "隐藏其他效果");
+        ui.separator();
+        ui.checkbox(&mut options.fast_big_bleed, "大扣血优化")
+        .on_hover_text(
+            "纯客户端回放加速（不影响任何服务端判定与奖励）：\n\
+             1. 队列积压连续空回合时自动合并跳过中间 UI 刷新；\n\
+             2. 收到服务端战斗结算包后直接跳过剩余积压回放秒进结算。",
+        );
     });
     if options != previous {
         ruffle_core::battle_visuals::set_options(options);
@@ -640,6 +650,7 @@ fn apply_panel_theme(ctx: &egui::Context) {
 }
 
 fn poll_live_battle() {
+    ruffle_core::aola_packet_tap::mark_battle_snapshot_consumer_active();
     let last_ver = LIVE_BATTLE_VER.get();
     if let Some((ver, groups)) = ruffle_core::aola_packet_tap::battle_snapshot_if_changed(last_ver) {
         LIVE_BATTLE_VER.set(ver);
@@ -1213,6 +1224,76 @@ fn show_graphics_page(
         if ui.checkbox(&mut h5_act, "活动图标高清").changed() {
             crate::aola_window::set_h5_act_icon(h5_act);
         }
+    });
+
+    ui.add_space(10.0);
+    glass_card(ui).show(ui, |ui| {
+        let snap = ruffle_core::aola_telemetry::snapshot();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("性能与内存遥测");
+            ui.weak(format!(
+                "· 调度状态：{}",
+                ruffle_core::aola_telemetry::governor_state_label(snap.governor_state)
+            ));
+            let mut smart_ws = crate::aola_memory_governor::is_smart_ws_trim_enabled();
+            if ui
+                .checkbox(&mut smart_ws, "退战/切图自动精简工作集")
+                .changed()
+            {
+                crate::aola_memory_governor::set_smart_ws_trim_enabled(smart_ws);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("释放空闲工作集").clicked() {
+                    crate::aola_memory_governor::request_manual_ws_trim();
+                }
+                if ui.small_button("清理冷资源").clicked() {
+                    crate::aola_memory_governor::request_manual_reclaim();
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.monospace(format!(
+            "FPS: {:.1}  平均: {:.1}ms  P95: {:.1}ms  P99: {:.1}ms  卡顿(>50/100/200ms): {}/{}/{}",
+            snap.actual_fps,
+            snap.avg_frame_ms,
+            snap.p95_frame_ms,
+            snap.p99_frame_ms,
+            snap.stutter_50ms,
+            snap.stutter_100ms,
+            snap.stutter_200ms,
+        ));
+        ui.monospace(format!(
+            "AVM2: {:.2}ms(峰{:.1})  渲染: {:.2}ms(峰{:.1})  GC: {:.2}ms({}次)  清理: {:.2}ms",
+            snap.last_avm2_us as f64 / 1000.0,
+            snap.max_avm2_us as f64 / 1000.0,
+            snap.last_render_us as f64 / 1000.0,
+            snap.max_render_us as f64 / 1000.0,
+            snap.last_gc_us as f64 / 1000.0,
+            snap.total_gc_cycles,
+            snap.last_reclaim_us as f64 / 1000.0,
+        ));
+        ui.monospace(format!(
+            "私有内存: {}MB  工作集: {}MB  缺页: {}  SWF: {}(唯一{})/{}MB  BitmapData: {}({}MB)",
+            snap.private_bytes / (1024 * 1024),
+            snap.working_set_bytes / (1024 * 1024),
+            snap.page_faults,
+            snap.swf_movies,
+            snap.swf_unique,
+            snap.swf_bytes / (1024 * 1024),
+            snap.bmd_count,
+            (snap.bmd_heap_bytes + snap.bmd_mapped_bytes) / (1024 * 1024),
+        ));
+        ui.monospace(format!(
+            "Spine: {}素材/{}贴图/{}MB  改模: {}包/{}MB  后台(下载/解码): {}/{}  淘汰重载: {}",
+            snap.spine_assets,
+            snap.spine_gpu_textures,
+            snap.spine_rgba_bytes / (1024 * 1024),
+            snap.mod_packs,
+            snap.mod_rgba_bytes / (1024 * 1024),
+            snap.bg_downloads,
+            snap.bg_decodes,
+            snap.reload_after_evict,
+        ));
     });
 }
 

@@ -194,6 +194,7 @@ pub struct Options {
     pub skill_name: bool,
     pub transform_effect: bool,
     pub standing_pose: bool,
+    pub fast_big_bleed: bool,
 }
 
 impl Options {

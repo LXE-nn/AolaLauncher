@@ -88,8 +88,10 @@ $itemMovieHook = @'
     }
 '@
 $functionSource = [IO.File]::ReadAllText((Join-Path $upstream 'core/src/avm2/function.rs')).Replace("`r`n", "`n")
-$functionAnchor = if ($functionSource.Contains($oldFunctionEntry)) { $oldFunctionEntry } else { $functionEntry }
-Add-Integration 'core/src/avm2/function.rs' $functionAnchor ($skillTraceCall + $itemMovieHook.Replace("`r`n", "`n") + "`n`n" + $functionEntry)
+if (-not $functionSource.Contains('battle_skill_trace::skip_item_movie')) {
+    $functionAnchor = if ($functionSource.Contains($oldFunctionEntry)) { $oldFunctionEntry } else { $functionEntry }
+    Add-Integration 'core/src/avm2/function.rs' $functionAnchor ($skillTraceCall + $itemMovieHook.Replace("`r`n", "`n") + "`n`n" + $functionEntry)
+}
 $staticPropertyOp = 'Op::GetPropertyStatic { multiname } => self.op_get_property_static(*multiname),'
 Add-Integration 'core/src/avm2/activation.rs' $staticPropertyOp 'Op::GetPropertyStatic { multiname } => self.op_get_property_static(*multiname, method),'
 $getStaticProperty = @'

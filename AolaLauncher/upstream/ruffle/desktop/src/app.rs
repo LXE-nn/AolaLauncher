@@ -142,6 +142,7 @@ impl MainWindow {
                 // new: macOS reports minimized windows as occluded instead, and
                 // on Wayland it always returns `None`.)
                 self.minimized = size.width == 0 && size.height == 0;
+                crate::aola_memory_governor::set_window_minimized(self.minimized);
 
                 if let Some(mut player) = self.player.get() {
                     player.set_viewport_dimensions(self.gui.render_dimensions(size));
@@ -191,7 +192,13 @@ impl MainWindow {
                 self.handle_player_event(PlayerEvent::FocusGained);
             }
             WindowEvent::Focused(false) => {
-                self.handle_player_event(PlayerEvent::FocusLost);
+                // On Windows 10/11, Microsoft Pinyin candidate window updates can briefly
+                // trigger Focused(false). Do not reset Flash focus while IME is composing,
+                // otherwise EditText::ensure_ime_committed() commits every intermediate preedit
+                // ("n" + "n'n" + "n'n'k" -> "nn'nn'n'k").
+                if !self.ime_composing {
+                    self.handle_player_event(PlayerEvent::FocusLost);
+                }
             }
             WindowEvent::MouseInput { button, state, .. } => {
                 if self.gui.is_context_menu_visible() {
@@ -344,7 +351,12 @@ impl MainWindow {
                     self.sync_ime_cursor_area();
                 }
                 Ime::Preedit(text, cursor) => {
-                    self.sync_ime_cursor_area();
+                    // Only reposition the OS IME candidate box once when composition begins.
+                    // Calling set_ime_cursor_area on every Preedit keystroke can cause Windows
+                    // TSF/Microsoft Pinyin to re-emit or corrupt active composition state.
+                    if !self.ime_composing && !text.is_empty() {
+                        self.sync_ime_cursor_area();
+                    }
                     // On Windows, the 1st keystroke of an IME composition can fire a regular
                     // `KeyboardInput` before `Ime::Preedit` arrives. Erase that leaked char
                     // atomically before forwarding `Ime::Preedit` so pinyin displays cleanly
@@ -571,7 +583,9 @@ impl MainWindow {
             && !self.occluded
             && let Some(player) = player.as_deref_mut()
         {
+            let t0 = Instant::now();
             player.render();
+            ruffle_core::aola_telemetry::record_render_us(t0.elapsed().as_micros() as u64);
         }
         if player_needs_render || self.gui.needs_render() {
             self.gui.window().request_redraw();
@@ -989,7 +1003,12 @@ impl ApplicationHandler<RuffleEvent> for App {
                 WindowEvent::RedrawRequested if self.appearance_visible => {
                     panel.render_control_panel(&self.event_loop_proxy);
                 }
-                _ => { let _ = panel.handle_event(&event); }
+                WindowEvent::RedrawRequested => {}
+                _ => {
+                    if self.appearance_visible {
+                        let _ = panel.handle_event(&event);
+                    }
+                }
             }
             return;
         }
@@ -1083,7 +1102,8 @@ impl ApplicationHandler<RuffleEvent> for App {
                     panel.window().request_redraw();
                 }
             }
-            crate::aola_memory_governor::tick(&main_window.player);
+            ruffle_render_wgpu::aola_sr::set_in_battle(ruffle_core::aola_telemetry::is_in_battle());
+crate::aola_memory_governor::tick(&main_window.player);
             main_window.about_to_wait(self.gilrs.as_mut());
 
             // The event loop is finished; let's find out how long we need to wait for.

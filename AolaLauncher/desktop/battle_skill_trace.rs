@@ -33,8 +33,7 @@ pub(crate) fn skip_item_movie<'gc>(
                 .instance_class()
                 .name()
                 .local_name()
-                .to_utf8_lossy()
-                .starts_with("BackGroundAppearMovie")
+                .starts_with(crate::string::WStr::from_units(b"BackGroundAppearMovie"))
         {
             tracing::info!(
                 target: "aola_battle",
@@ -45,13 +44,17 @@ pub(crate) fn skip_item_movie<'gc>(
     }
 
     let object = receiver.as_object()?;
+    let fight_pkg_prefix = crate::string::WStr::from_units(b"mmo.petfightnew.common");
 
     // Static methods on helper classes
     if let Some(cls_obj) = object.as_class_object() {
         let name = cls_obj.inner_class_definition().name();
+        let pkg_uri = name.namespace().as_uri_opt()?;
+        if !pkg_uri.starts_with(fight_pkg_prefix) {
+            return None;
+        }
         let local_name = name.local_name();
         let local = local_name.to_utf8_lossy();
-        let pkg_uri = name.namespace().as_uri_opt()?;
         let pkg = pkg_uri.to_utf8_lossy();
 
         // 1. Item use movie (`UseItemMovieHelper.getRevertMovie(url, callback)`)
@@ -124,9 +127,12 @@ pub(crate) fn skip_item_movie<'gc>(
 
     // Instance methods on battle handlers / controllers
     let inst_name = object.instance_class().name();
+    let pkg_uri = inst_name.namespace().as_uri_opt()?;
+    if !pkg_uri.starts_with(fight_pkg_prefix) {
+        return None;
+    }
     let local_name = inst_name.local_name();
     let local = local_name.to_utf8_lossy();
-    let pkg_uri = inst_name.namespace().as_uri_opt()?;
     let pkg = pkg_uri.to_utf8_lossy();
 
     // 4. Block battle background switching (`BackGroundViewHandler::changeSkillBackGround`)
@@ -420,6 +426,14 @@ pub(crate) fn skill_movie_option<'gc>(
     value: Value<'gc>,
     origin: &str,
 ) -> Value<'gc> {
+    // Fast-path filter on property name FIRST (zero allocation; rejects 99.99% of GetProperty ops).
+    let is_appear_flag = name == crate::string::WStr::from_units(b"isShowAppearEffect");
+    let is_skip_flag = !is_appear_flag && name == crate::string::WStr::from_units(b"isDebugSkipFightMv");
+    let is_low_quality =
+        !is_appear_flag && !is_skip_flag && name == crate::string::WStr::from_units(b"isLowQuality");
+    if !is_appear_flag && !is_skip_flag && !is_low_quality {
+        return value;
+    }
     if !origin.starts_with("https://aola.100bt.com/play/") {
         return value;
     }
@@ -430,6 +444,9 @@ pub(crate) fn skill_movie_option<'gc>(
     let Some(pkg_uri) = class_name.namespace().as_uri_opt() else {
         return value;
     };
+    if !pkg_uri.starts_with(crate::string::WStr::from_units(b"mmo.petfightnew.common")) {
+        return value;
+    }
     let pkg = pkg_uri.to_utf8_lossy();
     let visuals = crate::battle_visuals::options();
 
@@ -437,25 +454,22 @@ pub(crate) fn skill_movie_option<'gc>(
     //   `if (this.isShowAppearEffect) { this.showAppearEffect(); } else { this.dispatchGotPet(this.locaId); }`
     // Returning `false` takes the game's own official instant-appear branch for EVERY pet
     // across ALL eras (classic, super, legend, yiciyuan, xinghui, degenerator, gq, summons).
-    if visuals.appear_movie
-        && matches!(value, Value::Bool(true))
-        && name == crate::string::WStr::from_units(b"isShowAppearEffect")
-        && class_name.local_name().to_utf8_lossy() == "MCPetContainer"
-        && pkg == "mmo.petfightnew.common"
-    {
-        tracing::info!(
-            target: "aola_battle",
-            "MCPetContainer::isShowAppearEffect -> false (instant all-era appear)"
-        );
-        return Value::Bool(false);
+    if is_appear_flag {
+        if visuals.appear_movie
+            && matches!(value, Value::Bool(true))
+            && class_name.local_name() == crate::string::WStr::from_units(b"MCPetContainer")
+            && pkg == "mmo.petfightnew.common"
+        {
+            tracing::info!(
+                target: "aola_battle",
+                "MCPetContainer::isShowAppearEffect -> false (instant all-era appear)"
+            );
+            return Value::Bool(false);
+        }
+        return value;
     }
 
     if !matches!(value, Value::Bool(false)) {
-        return value;
-    }
-    let is_skip_flag = name == crate::string::WStr::from_units(b"isDebugSkipFightMv");
-    let is_low_quality = name == crate::string::WStr::from_units(b"isLowQuality");
-    if !is_skip_flag && !is_low_quality {
         return value;
     }
 

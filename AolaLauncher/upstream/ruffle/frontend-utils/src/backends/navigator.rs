@@ -357,29 +357,48 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     {
                         preload_pet_mod(source);
                     }
-                    // 1) Already-upgraded H5 `petfighticon` SWF in h5-cache.
-                    if h5_on
+                    // 1) Already-upgraded H5 `petfighticon` / `plain_peticon` / `petskinbackground` / `/baricons/` SWF in h5-cache.
+                    let h5_pre_cache_key = if h5_on
                         && let Some(source) = ruffle_core::aola_h5_pet::parse_petfighticon_id(url_str)
                         && ruffle_core::aola_h5_pet::resolve_pet_mod(source) == source
                         && ruffle_core::aola_local_appearance::icon(source, true).is_none()
                     {
-                        let swf_cache_key =
-                            ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_pfi", url_str);
-                        if let Some(cached_swf) =
+                        Some(ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_pfi", url_str))
+                    } else if h5_on
+                        && let Some(source) = ruffle_core::aola_h5_pet::parse_plain_peticon_id(url_str)
+                        && ruffle_core::aola_h5_pet::resolve_pet_mod(source) == source
+                        && ruffle_core::aola_local_appearance::icon(source, false).is_none()
+                    {
+                        Some(ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_pi", url_str))
+                    } else if h5_on
+                        && let Some(bg_id) = ruffle_core::aola_h5_pet::parse_petskinbackground_id(url_str)
+                        && ruffle_core::aola_h5_pet::resolve_poster_mod(bg_id).is_none()
+                        && ruffle_core::aola_local_appearance::poster(bg_id).is_none()
+                    {
+                        Some(ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_bg", url_str))
+                    } else if ruffle_core::aola_h5_pet::is_act_icon_enabled()
+                        && url_str.contains("/baricons/")
+                        && ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(url_str)
+                    {
+                        Some(ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_bar", url_str))
+                    } else {
+                        None
+                    };
+                    if let Some(swf_cache_key) = h5_pre_cache_key
+                        && let Some(cached_swf) =
                             ruffle_core::aola_h5_pet::disk_cache_get(&swf_cache_key)
-                        {
-                            let response: Box<dyn SuccessResponse> = Box::new(Response {
-                                url: url_str.to_string(),
-                                response_body: ResponseBody::File(Ok(cached_swf)),
-                                trace_id: None,
-                                trace_asset: None,
-                                resource_dump: None,
-                                text_encoding: None,
-                                status: 200,
-                                redirected: false,
-                            });
-                            return Ok(response);
-                        }
+                    {
+                        let response: Box<dyn SuccessResponse> = Box::new(Response {
+                            url: url_str.to_string(),
+                            response_body: ResponseBody::File(Ok(cached_swf)),
+                            trace_id: None,
+                            trace_asset: None,
+                            resource_dump: None,
+                            text_encoding: None,
+                            status: 200,
+                            redirected: false,
+                        });
+                        return Ok(response);
                     }
                     // 2) General versioned static game asset in swf-cache (excludes H5-upgraded
                     //    SWF families when H5 is enabled so their upgraders always run).
@@ -409,6 +428,18 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                                 .name("aola-config-xml-parse".to_string())
                                 .spawn(move || {
                                     ruffle_core::aola_packet_tap::ingest_official_config_xml(
+                                        &xml_bytes,
+                                    );
+                                })
+                                .ok();
+                        } else if url_str.starts_with("https://aola.100bt.com/play/sceneitem")
+                            && url_str.contains(".xml")
+                        {
+                            let xml_bytes = cached_bytes.clone();
+                            std::thread::Builder::new()
+                                .name("aola-sceneitem-xml-parse".to_string())
+                                .spawn(move || {
+                                    ruffle_core::aola_packet_tap::ingest_official_sceneitem_xml(
                                         &xml_bytes,
                                     );
                                 })
@@ -454,6 +485,7 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     tracing::info!(target: "aola_transport", "resource start id={} kind={}", id, kind);
                     id
                 });
+                let fetch_started = std::time::Instant::now();
                 let response = spawn_tokio(request_builder.send()).await.map_err(|e| {
                     if let Some(id) = trace {
                         tracing::info!(target: "aola_transport", "resource error id={} timeout={} connect={}", id, e.is_timeout(), e.is_connect());
@@ -486,6 +518,23 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                 })?;
 
                 let url = response.url().to_string();
+                {
+                    static LAUNCH_TIME: std::sync::OnceLock<std::time::Instant> =
+                        std::sync::OnceLock::new();
+                    let launch = *LAUNCH_TIME.get_or_init(std::time::Instant::now);
+                    if launch.elapsed() <= std::time::Duration::from_secs(20) {
+                        let ms = fetch_started.elapsed().as_millis();
+                        if ms >= 300 {
+                            tracing::info!(
+                                target: "aola_transport",
+                                ms = ms as u64,
+                                cached = false,
+                                url = %url,
+                                "slow startup resource"
+                            );
+                        }
+                    }
+                }
                 let text_encoding = response
                     .headers()
                     .get("Content-Type")
@@ -638,6 +687,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     let pet_id = pet_id.to_owned();
                     ruffle_core::aola_h5_pet::record_known_pet(&pet_id, "");
                     let eff_id = ruffle_core::aola_h5_pet::resolve_pet_mod(&pet_id);
+                    let can_cache_swf = local_icon.is_none()
+                        && eff_id == pet_id
+                        && ruffle_core::aola_h5_pet::is_enabled()
+                        && ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(&url);
                     let (_, face_url) = ruffle_core::aola_h5_pet::h5_urls_for_pet(&eff_id);
                     let face_key = format!("pet_face_{eff_id}.png");
                     let h5_client: reqwest::Client = (*client).clone();
@@ -664,6 +717,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         url: url.clone(),
                         error: Error::FetchError(e.to_string()),
                     })?;
+                    if can_cache_swf {
+                        let k = ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_pi", &url);
+                        ruffle_core::aola_h5_pet::disk_cache_put(&k, &final_bytes);
+                    }
                     let response: Box<dyn SuccessResponse> = Box::new(Response {
                         url,
                         response_body: ResponseBody::File(Ok(final_bytes)),
@@ -685,6 +742,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                 {
                     let custom_poster = ruffle_core::aola_local_appearance::poster(bg_id);
                     let poster_mod = ruffle_core::aola_h5_pet::resolve_poster_mod(bg_id);
+                    let can_cache_bg = custom_poster.is_none()
+                        && poster_mod.is_none()
+                        && ruffle_core::aola_h5_pet::is_enabled()
+                        && ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(&url);
                     let eff_bg_id = match &poster_mod {
                         Some(ruffle_core::aola_h5_pet::PosterMod::Official(id)) => id.clone(),
                         _ => bg_id.to_string(),
@@ -736,6 +797,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         url: url.clone(),
                         error: Error::FetchError(e.to_string()),
                     })?;
+                    if can_cache_bg {
+                        let k = ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_bg", &url);
+                        ruffle_core::aola_h5_pet::disk_cache_put(&k, &final_bytes);
+                    }
                     let response: Box<dyn SuccessResponse> = Box::new(Response {
                         url,
                         response_body: ResponseBody::File(Ok(final_bytes)),
@@ -824,6 +889,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         url: url.clone(),
                         error: Error::FetchError(e.to_string()),
                     })?;
+                    if ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(&url) {
+                        let k = ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_bar", &url);
+                        ruffle_core::aola_h5_pet::disk_cache_put(&k, &final_bytes);
+                    }
                     let response: Box<dyn SuccessResponse> = Box::new(Response {
                         url,
                         response_body: ResponseBody::File(Ok(final_bytes)),
@@ -843,10 +912,11 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     maybe_spawn_spine_fetch(&url, &client);
                 }
 
-                // Ingest official Aola Star `config~*.xml` for the full 2,000+ scene catalog.
+                // Ingest official Aola Star `config~*.xml` (2,000+ maps) and `sceneitem~*.xml` (1,000+ activities).
                 if matches!(request.method(), NavigationMethod::Get)
-                    && url.starts_with("https://aola.100bt.com/play/config")
                     && url.contains(".xml")
+                    && (url.starts_with("https://aola.100bt.com/play/config")
+                        || url.starts_with("https://aola.100bt.com/play/sceneitem"))
                 {
                     let bytes_res = spawn_tokio(response.bytes()).await;
                     let bytes = bytes_res
@@ -857,10 +927,19 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         .to_vec();
                     let parse_bytes = bytes.clone();
                     let cache_url = url.clone();
+                    let is_sceneitem = url.starts_with("https://aola.100bt.com/play/sceneitem");
                     std::thread::Builder::new()
-                        .name("aola-config-xml-parse".to_string())
+                        .name("aola-official-xml-parse".to_string())
                         .spawn(move || {
-                            ruffle_core::aola_packet_tap::ingest_official_config_xml(&parse_bytes);
+                            if is_sceneitem {
+                                ruffle_core::aola_packet_tap::ingest_official_sceneitem_xml(
+                                    &parse_bytes,
+                                );
+                            } else {
+                                ruffle_core::aola_packet_tap::ingest_official_config_xml(
+                                    &parse_bytes,
+                                );
+                            }
                             if ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(&cache_url) {
                                 ruffle_core::aola_h5_pet::static_cache_put(&cache_url, &parse_bytes);
                             }
@@ -1115,7 +1194,7 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     let close_connection = loop {
                         match receiver.try_recv() {
                             Ok(val) => {
-                                tracing::info!(target: "aola_transport", "dequeue handle={:?} bytes={}", handle, val.len());
+                                tracing::debug!(target: "aola_transport", "dequeue handle={:?} bytes={}", handle, val.len());
                                 pending_write.extend(val);
                             }
                             Err(TryRecvError::Empty) => break false,
@@ -1150,7 +1229,7 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         // we may block here and wait for new data.
                         match receiver.recv().await {
                             Ok(val) => {
-                                tracing::info!(target: "aola_transport", "dequeue handle={:?} bytes={}", handle, val.len());
+                                tracing::debug!(target: "aola_transport", "dequeue handle={:?} bytes={}", handle, val.len());
                                 pending_write.extend(val);
                             }
                             Err(_) => {
@@ -1346,19 +1425,90 @@ fn maybe_spawn_spine_fetch(url: &str, client: &reqwest::Client) {
     if ruffle_core::aola_spine::has_spine(&spine_key) {
         return;
     }
-    static ATTEMPTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
-        std::sync::OnceLock::new();
-    let should_fetch = ATTEMPTED
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-        .lock()
-        .is_ok_and(|mut s| s.insert((spine_key.clone(), stem.clone())));
+    #[derive(Clone, Copy)]
+    enum SpineFetchState {
+        InFlight,
+        Loaded,
+        Failed(std::time::Instant),
+    }
+    static ATTEMPTED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), SpineFetchState>>,
+    > = std::sync::OnceLock::new();
+    let attempted_map = ATTEMPTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    // Sync any keys evicted by `aola_spine::evict_idle_caches` so re-entering a scene
+    // can cleanly reload evicted assets instead of getting permanently stuck.
+    let evicted_batch = ruffle_core::aola_spine::take_evicted_keys();
+    let mut was_evicted_reload = false;
+    let should_fetch = if let Ok(mut map) = attempted_map.lock() {
+        for ek in evicted_batch {
+            map.retain(|(k, _), _| k != &ek);
+        }
+        let map_key = (spine_key.clone(), stem.clone());
+        match map.get(&map_key).copied() {
+            Some(SpineFetchState::InFlight) => false,
+            Some(SpineFetchState::Loaded) => {
+                // `has_spine(&spine_key)` was already false above, meaning it was evicted!
+                was_evicted_reload = true;
+                map.insert(map_key, SpineFetchState::InFlight);
+                true
+            }
+            Some(SpineFetchState::Failed(at))
+                if at.elapsed() < std::time::Duration::from_secs(30) =>
+            {
+                false
+            }
+            _ => {
+                map.insert(map_key, SpineFetchState::InFlight);
+                true
+            }
+        }
+    } else {
+        false
+    };
     if !should_fetch {
         return;
+    }
+    if was_evicted_reload {
+        ruffle_core::aola_telemetry::record_reload_after_evict();
     }
     let rt = visual_runtime();
     let spine_client: reqwest::Client = client.clone();
     let spine_key_bg = spine_key;
+    let stem_bg = stem.clone();
+    let orig_target_check: Option<(String, String)> = spine_key_bg
+        .split_once(':')
+        .map(|(_, rest)| match rest.split_once(':') {
+            Some((src, tgt)) => (src.to_string(), tgt.to_string()),
+            None => (rest.to_string(), rest.to_string()),
+        });
     rt.spawn(async move {
+        struct BgDownloadGuard {
+            key: (String, String),
+            loaded: bool,
+        }
+        impl Drop for BgDownloadGuard {
+            fn drop(&mut self) {
+                ruffle_core::aola_telemetry::dec_bg_downloads();
+                if let Some(m) = ATTEMPTED.get()
+                    && let Ok(mut map) = m.lock()
+                {
+                    if self.loaded {
+                        map.insert(self.key.clone(), SpineFetchState::Loaded);
+                    } else {
+                        map.insert(
+                            self.key.clone(),
+                            SpineFetchState::Failed(std::time::Instant::now()),
+                        );
+                    }
+                }
+            }
+        }
+        ruffle_core::aola_telemetry::inc_bg_downloads();
+        let mut dl_guard = BgDownloadGuard {
+            key: (spine_key_bg.clone(), stem_bg.clone()),
+            loaded: false,
+        };
         let fetch_cached = |u: String, ck: String| {
             let c = spine_client.clone();
             async move {
@@ -1450,12 +1600,21 @@ fn maybe_spawn_spine_fetch(url: &str, client: &reqwest::Client) {
         .await
         .ok()
         .flatten();
-        if let Some(asset) = parsed
-            && let Some(evicted_key) = ruffle_core::aola_spine::register_spine(spine_key_bg, asset)
-            && let Some(set) = ATTEMPTED.get()
-            && let Ok(mut s) = set.lock()
-        {
-            s.retain(|(k, _)| k != &evicted_key);
+        if let Some(asset) = parsed {
+            // Guard against stale async fetch overwriting a newly updated mod rule.
+            let still_current = orig_target_check.as_ref().is_none_or(|(src, tgt)| {
+                ruffle_core::aola_h5_pet::resolve_pet_mod(src) == *tgt
+            });
+            if !still_current {
+                return;
+            }
+            dl_guard.loaded = true;
+            if let Some(evicted_key) = ruffle_core::aola_spine::register_spine(spine_key_bg, asset)
+                && let Some(m) = ATTEMPTED.get()
+                && let Ok(mut map) = m.lock()
+            {
+                map.retain(|(k, _), _| k != &evicted_key);
+            }
         }
     });
 }

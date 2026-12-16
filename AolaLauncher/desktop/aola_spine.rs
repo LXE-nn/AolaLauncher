@@ -2343,9 +2343,17 @@ impl SpineAsset {
         // and return None for 1-2 frames so the main thread NEVER freezes decoding a 4K PNG.
         let rgba = atlas_page.ready_rgba.lock().ok()?.take();
         let Some(rgba) = rgba else {
+            const MAX_CONCURRENT_SPINE_DECODES: u64 = 4;
+            static ACTIVE_DECODES: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            if ACTIVE_DECODES.load(Ordering::Relaxed) >= MAX_CONCURRENT_SPINE_DECODES {
+                return None;
+            }
             if !atlas_page.decoding.swap(true, Ordering::AcqRel) {
+                ACTIVE_DECODES.fetch_add(1, Ordering::AcqRel);
+                crate::aola_telemetry::inc_bg_decodes();
                 let asset = Arc::clone(self);
-                std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name("aola-spine-decode".to_string())
                     .spawn(move || {
                         if let Some(p) = asset.pages.get(page) {
@@ -2356,8 +2364,14 @@ impl SpineAsset {
                             }
                             p.decoding.store(false, Ordering::Release);
                         }
-                    })
-                    .ok();
+                        ACTIVE_DECODES.fetch_sub(1, Ordering::AcqRel);
+                        crate::aola_telemetry::dec_bg_decodes();
+                    });
+                if spawned.is_err() {
+                    atlas_page.decoding.store(false, Ordering::Release);
+                    ACTIVE_DECODES.fetch_sub(1, Ordering::AcqRel);
+                    crate::aola_telemetry::dec_bg_decodes();
+                }
             }
             return None;
         };
@@ -2442,7 +2456,6 @@ impl SpineAsset {
         if custom_action && let Some((k,a))=crate::aola_local_appearance::rear_asset(key,anim_name){
             return a.render(&k,instance_id,anim_name,frame_idx,target_bounds,align_bottom,stage_matrix,base_transform,renderer,commands);
         }
-        if custom_action{crate::aola_local_appearance::observe_cutin(key,anim_name);}
         let local_clip = crate::aola_local_appearance::action(key, anim_name);
         let clip_name = local_clip.as_deref().unwrap_or(anim_name);
         let anim = self.animations.get(clip_name).or_else(|| {
@@ -3231,8 +3244,49 @@ const MAX_REGISTRY_ENTRIES: usize = 64;
 static REGISTRY_TICK: AtomicU64 = AtomicU64::new(0);
 static REGISTRY: OnceLock<Mutex<HashMap<String, (u64, Arc<SpineAsset>)>>> = OnceLock::new();
 
-/// Evicts idle Spine GPU atlas textures, unconsumed decoded RGBA buffers, and
-/// (when `aggressive`) trims the Spine asset registry to the 32 most recently used entries.
+static EVICTED_KEYS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn evicted_keys_queue() -> &'static Mutex<Vec<String>> {
+    EVICTED_KEYS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn take_evicted_keys() -> Vec<String> {
+    evicted_keys_queue()
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+impl SpineAsset {
+    pub fn drop_unconsumed_rgba(&self) -> usize {
+        let mut freed = 0usize;
+        for p in &self.pages {
+            if !p.decoding.load(Ordering::Acquire)
+                && let Ok(mut guard) = p.ready_rgba.try_lock()
+                && let Some(buf) = guard.take()
+            {
+                freed = freed.saturating_add(buf.len());
+            }
+        }
+        freed
+    }
+
+    pub fn rgba_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for p in &self.pages {
+            if let Ok(guard) = p.ready_rgba.try_lock()
+                && let Some(buf) = guard.as_ref()
+            {
+                total = total.saturating_add(buf.len());
+            }
+        }
+        total
+    }
+}
+
+/// Evicts idle Spine GPU atlas textures, unconsumed decoded RGBA buffers (both in
+/// the standard Spine registry and in local custom `PACKS`), and (when `aggressive`)
+/// trims the Spine asset registry to the 32 most recently used entries.
 pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
     let now = Instant::now();
     let gpu_expiry = if aggressive {
@@ -3240,23 +3294,22 @@ pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
     } else {
         Duration::from_secs(30)
     };
-    let evicted_gpu = SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
+    let (evicted_gpu, remaining_gpu) = SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
         let before = map.len();
         map.retain(|_, e| now.duration_since(e.last_used) < gpu_expiry);
-        before.saturating_sub(map.len())
+        (before.saturating_sub(map.len()), map.len())
     });
 
     let mut evicted_assets = 0usize;
+    let mut newly_evicted = Vec::new();
+    let mut remaining_assets = 0usize;
+    let mut remaining_rgba_bytes = 0usize;
     if let Ok(mut map) = registry().lock() {
         let cur_tick = REGISTRY_TICK.load(Ordering::Relaxed);
         // Drop any unconsumed decoded RGBA buffers on assets not used very recently.
         for (lu, asset) in map.values() {
             if aggressive || cur_tick.saturating_sub(*lu) > 24 {
-                for p in &asset.pages {
-                    if let Ok(mut guard) = p.ready_rgba.try_lock() {
-                        *guard = None;
-                    }
-                }
+                asset.drop_unconsumed_rgba();
             }
         }
         let target_cap = if aggressive { 32 } else { MAX_REGISTRY_ENTRIES };
@@ -3269,9 +3322,25 @@ pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
                 break;
             };
             map.remove(&oldest_k);
+            newly_evicted.push(oldest_k);
             evicted_assets += 1;
         }
+        remaining_assets = map.len();
+        for (_, asset) in map.values() {
+            remaining_rgba_bytes = remaining_rgba_bytes.saturating_add(asset.rgba_bytes());
+        }
     }
+    if !newly_evicted.is_empty()
+        && let Ok(mut q) = evicted_keys_queue().lock()
+    {
+        q.extend(newly_evicted);
+    }
+    crate::aola_telemetry::update_spine_stats(
+        remaining_assets as u64,
+        remaining_gpu as u64,
+        remaining_rgba_bytes as u64,
+    );
+    crate::aola_local_appearance::evict_idle_rgba(aggressive);
     (evicted_gpu, evicted_assets)
 }
 

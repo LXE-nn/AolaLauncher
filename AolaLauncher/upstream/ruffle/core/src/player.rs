@@ -664,46 +664,86 @@ impl Player {
         &mut self,
         aggressive: bool,
     ) -> (usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) {
+        let reclaim_start = std::time::Instant::now();
         let frame_now = crate::aola_display_cache::current_frame();
         // Only evict genuinely cold resources (60s+ idle in normal mode) so active UI/battle
         // textures, meshes, and verified AVM2 methods are NEVER thrashing mid-gameplay.
         let idle_frames = if aggressive { 360 } else { 1800 };
         let (spine_gpu_evicted, _spine_assets_evicted) =
             crate::aola_spine::evict_idle_caches(aggressive);
-        let (evicted_meshes, evicted_bitmaps, evicted_verified, evicted_verified_bytes, movies, swf_bytes) =
-            self.gc_arena.borrow_mut().mutate_root(|mc, root| {
-                let mut data = root.data.borrow_mut(mc);
-                let (m, b) = data.library.evict_idle_gpu_resources(mc, frame_now, idle_frames);
-                // Only evict verified AVM2 bytecode under true emergency memory pressure;
-                // otherwise re-verifying thousands of hot methods causes 150-200ms stutter.
-                let (vm, vb) = if aggressive {
-                    data.avm2.evict_idle_verified_methods(mc, frame_now, idle_frames)
-                } else {
-                    (0, 0)
-                };
-                data.library.sweep_font_caches();
-                let mut films = 0usize;
-                let mut bytes = 0usize;
-                for movie in data.library.known_movies(mc) {
-                    films += 1;
-                    bytes = bytes.saturating_add(movie.data().len());
-                }
-                (m, b.saturating_add(spine_gpu_evicted), vm, vb, films, bytes)
-            });
+        let (
+            evicted_meshes,
+            evicted_bitmaps,
+            evicted_verified,
+            evicted_verified_bytes,
+            movies,
+            unique_movies,
+            swf_bytes,
+        ) = self.gc_arena.borrow_mut().mutate_root(|mc, root| {
+            let mut data = root.data.borrow_mut(mc);
+            let (m, b) = data
+                .library
+                .evict_idle_gpu_resources(mc, frame_now, idle_frames);
+            // Only evict verified AVM2 bytecode under true emergency memory pressure;
+            // otherwise re-verifying thousands of hot methods causes 150-200ms stutter.
+            let (vm, vb) = if aggressive {
+                data.avm2
+                    .evict_idle_verified_methods(mc, frame_now, idle_frames)
+            } else {
+                (0, 0)
+            };
+            data.library.sweep_font_caches();
+            let mut films = 0usize;
+            let mut bytes = 0usize;
+            let mut unique_urls = std::collections::HashSet::new();
+            for movie in data.library.known_movies(mc) {
+                films += 1;
+                bytes = bytes.saturating_add(movie.data().len());
+                unique_urls.insert(movie.url().to_string());
+            }
+            (
+                m,
+                b.saturating_add(spine_gpu_evicted),
+                vm,
+                vb,
+                films,
+                unique_urls.len(),
+                bytes,
+            )
+        });
 
+        let gc_start = std::time::Instant::now();
         let mut arena = self.gc_arena.borrow_mut();
         let gc_before = arena.metrics().total_gc_count();
         if aggressive {
-            if !matches!(arena.collection_phase(), gc_arena::arena::CollectionPhase::Sleeping) {
+            if !matches!(
+                arena.collection_phase(),
+                gc_arena::arena::CollectionPhase::Sleeping
+            ) {
                 Self::finish_gc_cycle(&mut arena);
             }
             Self::finish_gc_cycle(&mut arena);
-        } else if !matches!(arena.collection_phase(), gc_arena::arena::CollectionPhase::Sleeping) {
+        } else if !matches!(
+            arena.collection_phase(),
+            gc_arena::arena::CollectionPhase::Sleeping
+        ) {
             arena.collect_debt();
         }
         let gc_after = arena.metrics().total_gc_count();
+        let gc_us = gc_start.elapsed().as_micros() as u64;
+        crate::aola_telemetry::record_gc(gc_us, (gc_after.saturating_sub(gc_before)) as u64, 0);
+
         let (bmd_count, bmd_heap_bytes, bmd_mapped_bytes) =
             crate::bitmap::bitmap_data::bitmap_data_stats();
+        crate::aola_telemetry::update_swf_and_bitmap_stats(
+            movies as u64,
+            unique_movies as u64,
+            swf_bytes as u64,
+            bmd_count as u64,
+            bmd_heap_bytes as u64,
+            bmd_mapped_bytes as u64,
+        );
+        crate::aola_telemetry::record_reclaim_us(reclaim_start.elapsed().as_micros() as u64);
         (
             evicted_meshes,
             evicted_bitmaps,
@@ -1807,9 +1847,27 @@ impl Player {
                     }
                 }
 
-                // Ensure that hover is canceled when an object disappears,
-                // even if the mouse was idle.
-                if !hovered.as_displayobject().visible() {
+                // Ensure that hover is canceled when an object (or any ancestor) disappears,
+                // is removed from the stage, or becomes mouse-disabled, even if the mouse was idle.
+                // Fixes AS3 battle skill tooltips staying stuck on screen after rapid clicks/switches.
+                let mut cur = hovered.as_displayobject();
+                let mut still_interactive = hovered.mouse_enabled();
+                let mut on_stage = false;
+                while still_interactive {
+                    if !cur.visible() {
+                        still_interactive = false;
+                        break;
+                    }
+                    if cur.as_stage().is_some() {
+                        on_stage = true;
+                        break;
+                    }
+                    match cur.parent() {
+                        Some(parent) => cur = parent,
+                        None => break,
+                    }
+                }
+                if !still_interactive || !on_stage {
                     skip_mouse_hover = false;
                 }
             }
@@ -2283,6 +2341,7 @@ impl Player {
             run_all_phases_avm2(context);
             crate::avm2::aola_avm2_hook::tick_frame(context);
             avm2_us = t_avm2.elapsed().as_micros() as u64;
+            crate::aola_telemetry::record_avm2_us(avm2_us);
             Avm1::run_frame(context);
             AudioManager::update_sounds(context);
             LocalConnections::update_connections(context);
@@ -2323,6 +2382,10 @@ impl Player {
                 }
             });
             if should_log {
+                let (bmd_draw_us, bmd_draws, mc_skip_us, mc_skips, avm2_calls) =
+                    crate::aola_h5_pet::take_frame_avm2_breakdown();
+                let (enter_us, construct_us, scripts_us, goto_us, goto_cnt, orphans) =
+                    crate::aola_h5_pet::take_frame_phase_breakdown();
                 let other_tick_us = tick_us
                     .saturating_sub(preload_us)
                     .saturating_sub(avm2_us)
@@ -2333,15 +2396,32 @@ impl Player {
                     tick_ms = format_args!("{:.1}", tick_us as f64 / 1000.0),
                     preload_ms = format_args!("{:.1}", preload_us as f64 / 1000.0),
                     avm2_ms = format_args!("{:.1}", avm2_us as f64 / 1000.0),
+                    enter_ms = format_args!("{:.1}", enter_us as f64 / 1000.0),
+                    construct_ms = format_args!("{:.1}", construct_us as f64 / 1000.0),
+                    scripts_ms = format_args!("{:.1}", scripts_us as f64 / 1000.0),
+                    goto_ms = format_args!("{:.1}", goto_us as f64 / 1000.0),
+                    goto_cnt = goto_cnt,
+                    orphans = orphans,
                     post_cb_ms = format_args!("{:.1}", post_cb_us as f64 / 1000.0),
                     gc_other_ms = format_args!("{:.1}", other_tick_us as f64 / 1000.0),
                     render_ms = format_args!("{:.1}", render_us as f64 / 1000.0),
                     bmd_decode_ms = format_args!("{:.1}", bmd_us as f64 / 1000.0),
                     bmd_decodes = bmd_cnt,
+                    bmd_draw_ms = format_args!("{:.1}", bmd_draw_us as f64 / 1000.0),
+                    bmd_draws = bmd_draws,
+                    mc_skip_ms = format_args!("{:.1}", mc_skip_us as f64 / 1000.0),
+                    mc_skips = mc_skips,
+                    avm2_calls = avm2_calls,
                     spine_ms = format_args!("{:.1}", spine_us as f64 / 1000.0),
                     "slow frame"
                 );
+            } else {
+                let _ = crate::aola_h5_pet::take_frame_avm2_breakdown();
+                let _ = crate::aola_h5_pet::take_frame_phase_breakdown();
             }
+        } else {
+            let _ = crate::aola_h5_pet::take_frame_avm2_breakdown();
+            let _ = crate::aola_h5_pet::take_frame_phase_breakdown();
         }
     }
 

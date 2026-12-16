@@ -244,38 +244,50 @@ pub fn exec<'gc>(
     activation: &mut Activation<'_, 'gc>,
     callee: Option<FunctionObject<'gc>>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Some(strategy) = super::aola_avm2_hook::legacy_movie_strategy_type(
-        method, scope.domain(), receiver, user_arguments, activation,
-    ) {
-        return Ok(strategy);
-    }
-    super::aola_avm2_hook::observe_visual_method(method, receiver, user_arguments, activation);
-    let (replacement, _visual_scope) =
-        super::aola_avm2_hook::visual_method_context(method, receiver, user_arguments);
+    let is_bytecode = matches!(method.method_kind(), MethodKind::Bytecode { .. });
     let mut visual_arguments;
-    let user_arguments = if let Some((index, value)) = replacement {
-        visual_arguments = user_arguments.to_vec();
-        visual_arguments[index] = value;
-        FunctionArgs::from_slice(&visual_arguments)
+    let mut _visual_scope = None;
+    let user_arguments = if is_bytecode {
+        crate::aola_h5_pet::record_avm2_call();
+        if let Some(strategy) = super::aola_avm2_hook::legacy_movie_strategy_type(
+            method, scope.domain(), receiver, user_arguments, activation,
+        ) {
+            return Ok(strategy);
+        }
+        super::aola_avm2_hook::observe_visual_method(method, receiver, user_arguments, activation);
+        let (replacement, scope_guard) =
+            super::aola_avm2_hook::visual_method_context(method, receiver, user_arguments);
+        _visual_scope = scope_guard;
+        let user_arguments = if let Some((index, value)) = replacement {
+            visual_arguments = user_arguments.to_vec();
+            visual_arguments[index] = value;
+            FunctionArgs::from_slice(&visual_arguments)
+        } else {
+            user_arguments
+        };
+
+        super::battle_skill_trace::trace_skill_method(
+            method,
+            receiver,
+            activation.context.root_swf.url(),
+        );
+
+        if let Some(result) = super::battle_skill_trace::skip_item_movie(
+            method,
+            receiver,
+            user_arguments,
+            activation,
+        ) {
+            return result;
+        }
+
+        super::aola_avm2_hook::on_method_enter(method, receiver, user_arguments, activation);
+        user_arguments
     } else {
         user_arguments
     };
 
     let mc = activation.gc();
-
-    super::battle_skill_trace::trace_skill_method(method, receiver, activation.context.root_swf.url());
-
-    if let Some(result) = super::battle_skill_trace::skip_item_movie(method, receiver, user_arguments, activation) {
-        return result;
-    }
-
-    super::aola_avm2_hook::on_method_enter(method, receiver, user_arguments, activation);
-
-    super::battle_skill_trace::trace_skill_method(method, receiver, activation.context.root_swf.url());
-
-    if let Some(result) = super::battle_skill_trace::skip_item_movie(method, receiver, user_arguments, activation) {
-        return result;
-    }
 
     let caller_dxns = activation.default_xml_namespace();
 
@@ -400,10 +412,16 @@ pub fn exec<'gc>(
         }
     };
     activation.context.avm2.pop_call(mc);
-    if let Ok(value) = &ret {
-        super::aola_avm2_hook::observe_visual_return(method, receiver, user_arguments, *value, activation);
-        super::aola_avm2_hook::update_skill_visual(method, receiver, user_arguments);
-        super::aola_avm2_hook::on_method_exit(method, receiver, activation);
+    if is_bytecode
+        && let Ok(value) = &ret
+    {
+        super::aola_avm2_hook::on_bytecode_return(
+            method,
+            receiver,
+            user_arguments,
+            *value,
+            activation,
+        );
     }
     ret
 }

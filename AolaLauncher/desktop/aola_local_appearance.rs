@@ -224,8 +224,7 @@ fn spine(budget: &mut ByteBudget, dir: &Path, config: &Value) -> Result<Option<A
 }
 
 struct Cutin {
-    data: Arc<[u8]>, codes: Vec<String>, delay: u64,
-    seen: Mutex<HashMap<String,Instant>>,
+    data: Arc<[u8]>, delay: u64,
 }
 static CLIP: Mutex<Option<(Instant,Arc<[u8]>)>>=Mutex::new(None);
 pub fn take_cutin()->Option<Arc<[u8]>>{
@@ -248,18 +247,18 @@ pub fn layout(key:&str,action:&str,scale:f32)->(f32,f32,f32){
     let (s,x,y)=PACKS.read().ok().and_then(|p|p.get(&id).map(|p|p.layout[index])).unwrap_or_default();
     (s.unwrap_or(scale),x,y)
 }
-pub fn observe_cutin(key:&str,action:&str){
-    let Some((side,code))=action.split_once('_') else{return};
-    let Some(id)=pack_id(key) else{return};
-    let Ok(packs)=PACKS.read() else{return};
-    let Some(c)=packs.get(&id).and_then(|p|p.cutin.as_ref()) else{return};
-    if !c.codes.iter().any(|v|v==code){return}
-    let now=Instant::now();
-    if let Ok(mut seen)=c.seen.lock(){
-        if seen.insert(side.to_owned(),now).is_some_and(|prev|now.saturating_duration_since(prev).as_millis()<1200){return}
-        if let Ok(mut slot)=CLIP.lock() && slot.is_none(){
-            *slot=Some((now+std::time::Duration::from_millis(c.delay),c.data.clone()));
-        }
+// PMSkill.getSkillType() values, NOT motion frames. Includes the nine
+// PMSkillTypes.isGQKillBig variants. No inferred positives from cost or slot.
+pub(crate) fn is_ultimate_type(kind: i64) -> bool {
+    matches!(kind, 1..=4 | 13 | 16 | 20 | 22 | 27 | 51 | 58..=60 | 72 | 75 | 82 | 85 | 111)
+}
+
+pub(crate) fn observe_cutin(id: u32) {
+    let Ok(packs) = PACKS.read() else { return };
+    let Some(c) = packs.get(&id).and_then(|p| p.cutin.as_ref()) else { return };
+    if let Ok(mut slot) = CLIP.lock() && slot.is_none()
+    {
+        *slot = Some((Instant::now() + std::time::Duration::from_millis(c.delay), c.data.clone()));
     }
 }
 
@@ -307,9 +306,8 @@ fn load_manifest(path: &Path) -> Result<Pack, String> {
         let v=&config["cutin"];
         let bytes=budget.read(dir,v["file"].as_str().ok_or("缺少演出文件")?,16*1024*1024)?;
         if !(bytes.get(4..8)==Some(b"ftyp") || bytes.starts_with(&[26,69,223,163])){return Err("演出文件须为 MP4 或 WebM".into())}
-        let codes:Vec<_>=v["codes"].as_array().into_iter().flatten().filter_map(|n|n.as_str()).filter(|n|matches!(*n,"3"|"9"|"11")).map(str::to_owned).collect();
-        if codes.is_empty(){return Err("请指定大招演出编号".into())}
-        Some(Cutin{data:bytes.into(),codes,delay:v["delay"].as_u64().unwrap_or(350).min(3000),seen:Mutex::new(HashMap::new())})
+        // Old manifests contain animation codes. Only native skill types trigger videos now.
+        Some(Cutin{data:bytes.into(),delay:v["delay"].as_u64().unwrap_or(350).min(3000)})
     };
     let bag_png = config["bagIcon"].as_str().map(|p| png(&mut budget, dir, p)).transpose()?;
     let fight_png = config["fightIcon"].as_str().map(|p| png(&mut budget, dir, p)).transpose()?;
@@ -454,6 +452,36 @@ pub fn has_packs() -> bool {
     HAS_PACKS.load(Relaxed) && aola_h5_pet::is_mod_enabled()
 }
 
+/// Drops unconsumed decoded RGBA buffers inside custom `PACKS` SpineAssets (they
+/// re-decode asynchronously on demand if their GPU textures are ever evicted) and
+/// publishes current mod pack memory stats to `aola_telemetry`.
+pub fn evict_idle_rgba(aggressive: bool) {
+    let Ok(packs) = PACKS.read() else {
+        return;
+    };
+    let mut total_rgba = 0usize;
+    for pack in packs.values() {
+        for slot in [
+            &pack.portrait,
+            &pack.battle,
+            &pack.rear,
+            &pack.bag_icon,
+            &pack.bag_round_icon,
+            &pack.fight_icon,
+            &pack.bag_poster,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if aggressive {
+                slot.drop_unconsumed_rgba();
+            }
+            total_rgba = total_rgba.saturating_add(slot.rgba_bytes());
+        }
+    }
+    crate::aola_telemetry::update_mod_stats(packs.len() as u64, total_rgba as u64);
+}
+
 pub fn is_bound(id: u32) -> bool {
     has_packs() && PACKS.read().is_ok_and(|packs| packs.contains_key(&id))
 }
@@ -499,20 +527,22 @@ fn select_battle_action<'a>(
     // PetFace.BACK = 2. Explicit side codes still override directional defaults.
     let facing = if side == "2" { "back" } else { "front" };
     let directional = |role: &str| actions.get(&format!("{facing}_{role}"));
-    if matches!(kind, "3" | "9" | "11") {
+    if kind == "special" {
         return directional("special")
+            .or_else(|| actions.get(&format!("{side}_9")))
+            .or_else(|| actions.get("special"))
+            .or_else(|| actions.get("front_special"))
+            .or_else(|| actions.get("1_9"))
             .or_else(|| actions.get(&format!("{side}_4")))
             .or_else(|| directional("attack"))
-            .or_else(|| actions.get("special"))
             .or_else(|| actions.get("attack"))
-            .or_else(|| actions.get("front_special"))
             .or_else(|| actions.get("front_attack"))
             .or_else(|| actions.get("1_4"));
     }
     let semantic = match kind {
         "0" | "1" => "idle",
         "2" => "defend",
-        "4" | "6" => "attack",
+        "3" | "4" | "6" | "9" | "10" | "11" => "attack",
         "5" | "cast" => "cast",
         "7" => "appear",
         "8" => "hurt",
@@ -522,7 +552,7 @@ fn select_battle_action<'a>(
         .or_else(|| match kind {
             "1" => actions.get(&format!("{side}_0")),
             "cast" => actions.get(&format!("{side}_5")),
-            "6" => actions.get(&format!("{side}_4")),
+            "3" | "6" | "9" | "10" | "11" => actions.get(&format!("{side}_4")),
             _ => None,
         })
         .or_else(|| actions.get(semantic))
@@ -531,7 +561,7 @@ fn select_battle_action<'a>(
         .or_else(|| match kind {
             "1" => actions.get("1_0"),
             "cast" => actions.get("1_5"),
-            "6" => actions.get("1_4"),
+            "3" | "6" | "9" | "10" | "11" => actions.get("1_4"),
             _ => None,
         })
 }
@@ -609,6 +639,24 @@ mod tests {
         clips.insert("back_idle".into(), "rear".into());
         assert_eq!(select_battle_action(&clips, "2_0").unwrap(), "rear");
         assert_eq!(select_battle_action(&clips, "1_0").unwrap(), "front");
+    }
+
+    #[test]
+    fn native_ultimate_classification() {
+        for k in [1,2,3,4,13,16,20,22,27,51,58,59,60,72,75,82,85,111] {
+            assert!(is_ultimate_type(k));
+        }
+        for k in [-35,-1,0,5,6,9,11,14,15,17,23,24,28,47,49,50,52,66,83,84,86,112,125,999] {
+            assert!(!is_ultimate_type(k));
+        }
+        let clips = HashMap::from([
+            ("front_special".into(),"ult".into()), ("back_special".into(),"rear_ult".into()),
+            ("attack".into(),"hit".into()), ("cast".into(),"support".into())
+        ]);
+        for (code, result) in [("1_special","ult"),("2_special","rear_ult"),("2_cast","support"),
+                               ("1_3","hit"),("2_9","hit"),("1_11","hit")] {
+            assert_eq!(select_battle_action(&clips,code).map(String::as_str),Some(result));
+        }
     }
 
     #[test]

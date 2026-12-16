@@ -91,6 +91,83 @@ pub fn static_cache_dir() -> Option<std::path::PathBuf> {
     )
 }
 
+/// Runs a one-shot, background-only LRU/TTL prune strictly scoped to the managed
+/// `swf-cache` (max 1.5 GB, 30d) and `h5-pet-cache` (max 1.0 GB, 30d) directories.
+/// Never touches user configs, mod packs, login data, subdirectories, or unknown files.
+pub fn schedule_safe_disk_cache_prune() {
+    static PRUNED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PRUNED_ONCE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let Some(swf_dir) = static_cache_dir() else {
+        return;
+    };
+    let h5_dir = swf_dir
+        .parent()
+        .map(|p| p.join("h5-pet-cache"));
+    let _ = std::thread::Builder::new()
+        .name("aola-disk-cache-prune".to_string())
+        .spawn(move || {
+            let max_age = std::time::Duration::from_secs(30 * 24 * 3600);
+            prune_single_cache_dir(&swf_dir, 1536 * 1024 * 1024, max_age);
+            if let Some(dir) = h5_dir {
+                prune_single_cache_dir(&dir, 1024 * 1024 * 1024, max_age);
+            }
+        });
+}
+
+fn prune_single_cache_dir(dir: &std::path::Path, max_bytes: u64, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "swf" | "png" | "jpg" | "jpeg" | "webp" | "mp3" | "json" | "atlas" | "bin"
+                )
+            });
+        if !ext_ok {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(now);
+        if let Ok(age) = now.duration_since(modified)
+            && age > max_age
+        {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((path, len, modified));
+    }
+    if total_bytes <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, m)| *m);
+    for (path, len, _) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
 /// Returns true if `url` is a content-versioned immutable static game asset on `aola.100bt.com/play/`
 /// that is safe to cache persistently on disk. Strictly excludes entrypoints, version tables,
 /// login/session endpoints, dynamic configs, and URLs with query strings.
@@ -105,9 +182,15 @@ pub fn is_cacheable_static_asset_url(url: &str) -> bool {
         return false;
     };
     let lower = path.to_ascii_lowercase();
-    // Never cache entrypoints, version manifests, login/auth, or dynamic config files.
-    if lower.starts_with("loader")
-        || lower.starts_with("versiondata")
+    // Never cache entrypoints, unversioned manifests, login/auth, or dynamic config endpoints.
+    // Note: `loader_res~<ver>.swf`, `versiondata~<ver>.swf`, and versioned root XMLs
+    // (`config~<ver>.xml`, `sceneitem~<ver>.xml`, `iconfig~<ver>.xml`) ARE immutable versioned
+    // assets whose filenames change on every update, so caching them on disk is safe.
+    if lower == "loader.swf"
+        || lower.starts_with("loader~")
+        || lower.starts_with("loader/")
+        || lower == "versiondata.swf"
+        || lower.starts_with("versiondata/")
         || lower.starts_with("user/login")
         || lower.starts_with("config/")
         || lower.contains("cgi")
@@ -122,7 +205,10 @@ pub fn is_cacheable_static_asset_url(url: &str) -> bool {
     let Some((stem, ext)) = fname.rsplit_once('.') else {
         return false;
     };
-    if !matches!(ext, "swf" | "png" | "jpg" | "jpeg" | "webp" | "mp3" | "json" | "atlas") {
+    if !matches!(
+        ext,
+        "swf" | "png" | "jpg" | "jpeg" | "webp" | "mp3" | "json" | "atlas" | "xml"
+    ) {
         return false;
     }
     let Some((_, ver)) = stem.rsplit_once('~') else {
@@ -1623,8 +1709,11 @@ mod tests {
         assert!(!is_cacheable_static_asset_url(
             "https://aola.100bt.com/play/loader~20261203133153930.swf"
         ));
-        assert!(!is_cacheable_static_asset_url(
+        assert!(is_cacheable_static_asset_url(
             "https://aola.100bt.com/play/versiondata~20261203133153930.swf"
+        ));
+        assert!(!is_cacheable_static_asset_url(
+            "https://aola.100bt.com/play/versiondata.swf"
         ));
         assert!(!is_cacheable_static_asset_url(
             "https://aola.100bt.com/play/user/login~2026012289000603.swf"
@@ -1634,6 +1723,15 @@ mod tests {
         ));
         assert!(!is_cacheable_static_asset_url(
             "https://aola.100bt.com/play/pet/newpetpackage~2026111953323155.swf?t=1"
+        ));
+        assert!(is_cacheable_static_asset_url(
+            "https://aola.100bt.com/play/loader_res~20261203133153930.swf"
+        ));
+        assert!(is_cacheable_static_asset_url(
+            "https://aola.100bt.com/play/config~20261210555457410.xml"
+        ));
+        assert!(is_cacheable_static_asset_url(
+            "https://aola.100bt.com/play/sceneitem~20261210555457410.xml"
         ));
         assert!(!is_cacheable_static_asset_url(
             "https://aola.100bt.com/play/pet/unversioned.swf"
