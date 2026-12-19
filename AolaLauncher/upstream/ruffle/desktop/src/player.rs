@@ -501,6 +501,11 @@ impl PlayerController {
             self.preferences.clone(),
             self.file_picker.clone(),
         ));
+        if crate::aola_window::is_muted()
+            && let Some(mut player) = self.get()
+        {
+            player.set_volume(0.0);
+        }
     }
 
     pub fn destroy(&mut self) {

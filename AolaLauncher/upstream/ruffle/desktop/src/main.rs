@@ -15,6 +15,7 @@ mod recording;
 mod perf;
 mod cli;
 mod aola_window;
+mod aola_bgm;
 mod aola_mod_ui;
 mod aola_plugins;
 mod developer_panel;

@@ -217,8 +217,12 @@ impl RuffleGui {
         self.dialogs
             .recreate_open_dialog(opt, Some(content_descriptor), self.event_loop.clone());
 
-        player.set_volume(self.dialogs.volume_controls.get_volume());
         crate::aola_window::init_prefs();
+        if crate::aola_window::is_muted() {
+            player.set_volume(0.0);
+        } else {
+            player.set_volume(self.dialogs.volume_controls.get_volume());
+        }
         let fps = crate::aola_window::target_fps();
         if fps > 0 {
             player.set_frame_rate_override(Some(f64::from(fps)));

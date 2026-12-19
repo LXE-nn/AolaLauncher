@@ -320,6 +320,97 @@ pub fn pending_online_send_count() -> usize {
 }
 
 // ============================================================================
+// Custom Script Timed Execution Queue (Send / Scene / Panel / ClearLoading)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub enum ScriptActionKind {
+    Send {
+        id: i32,
+        cmd: String,
+        param: serde_json::Value,
+    },
+    Scene(String),
+    Panel {
+        file: String,
+        cls: String,
+        show_panel_data: String,
+    },
+    ClearLoading,
+    StatusNote(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct QueuedScriptAction {
+    pub script_name: String,
+    pub step_index: usize,
+    pub step_total: usize,
+    pub kind: ScriptActionKind,
+    pub run_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct ScriptQueueState {
+    queue: VecDeque<QueuedScriptAction>,
+    last_status: String,
+}
+
+static SCRIPT_QUEUE: OnceLock<Mutex<ScriptQueueState>> = OnceLock::new();
+
+fn script_queue() -> &'static Mutex<ScriptQueueState> {
+    SCRIPT_QUEUE.get_or_init(|| Mutex::new(ScriptQueueState::default()))
+}
+
+pub fn enqueue_script_actions(items: Vec<QueuedScriptAction>) {
+    if items.is_empty() {
+        return;
+    }
+    if let Ok(mut st) = script_queue().lock() {
+        for item in items {
+            if st.queue.len() >= 2048 {
+                break;
+            }
+            st.queue.push_back(item);
+        }
+    }
+}
+
+pub fn clear_script_actions() {
+    if let Ok(mut st) = script_queue().lock() {
+        st.queue.clear();
+        st.last_status = "已手动停止脚本执行队列".to_string();
+    }
+}
+
+pub fn script_queue_status() -> (usize, String) {
+    script_queue()
+        .lock()
+        .map_or((0, String::new()), |st| (st.queue.len(), st.last_status.clone()))
+}
+
+pub fn take_due_script_action() -> Option<QueuedScriptAction> {
+    let mut st = script_queue().lock().ok()?;
+    let front = st.queue.front()?;
+    if std::time::Instant::now() >= front.run_at {
+        let item = st.queue.pop_front()?;
+        match &item.kind {
+            ScriptActionKind::StatusNote(msg) => {
+                st.last_status = msg.clone();
+            }
+            _ => {
+                st.last_status = format!(
+                    "正在执行：{} ({}/{})",
+                    item.script_name, item.step_index, item.step_total
+                );
+            }
+        }
+        Some(item)
+    } else {
+        None
+    }
+}
+
+// ============================================================================
 // World Map Teleport Queue & Scene Catalog (`SceneManager.loadScene(key)`)
 // ============================================================================
 

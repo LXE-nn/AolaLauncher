@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; media-src blob:; style-src 'unsafe-inline'; img-src blob: data:; connect-src blob: data:"><title>星启 · 改模工坊</title><style>
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; media-src blob:; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self' blob: data:"><title>星启 · 改模工坊</title><style>
 *{box-sizing:border-box}body{margin:0;background:#0b1018;color:#e4edfb;font:14px 'Microsoft YaHei UI',sans-serif;--c:#66e6d1;--line:#293444;--bg:#131c29;min-width:860px}header,footer,.row,nav{display:flex;align-items:center;gap:10px}header{height:68px;padding:0 22px;background:#101823;border-bottom:1px solid var(--line)}b{font-size:17px}small,.sub{color:#95a7bd;font-size:12px;line-height:1.7}strong,.mint{color:var(--c)}.grow{flex:1;min-width:0}button,select,input{color:inherit;font:inherit;background:#1a2636;border:1px solid #344258;border-radius:7px;padding:9px 11px;min-width:0;max-width:100%}button,select{cursor:pointer}button:hover,select:hover{border-color:var(--c)}button:disabled{opacity:.4;cursor:default}.primary{background:var(--c);color:#082725;font-weight:bold;border-color:transparent}button.on{color:var(--c);background:#17383e;border-color:#29615f}main{height:calc(100vh - 106px);min-height:560px;display:grid;grid-template-columns:clamp(225px,19vw,296px) 1fr clamp(262px,22vw,330px)}aside{background:var(--bg);overflow:auto;border-right:1px solid var(--line);scrollbar-width:thin;scrollbar-color:#405067 transparent}aside:last-child{border-left:1px solid var(--line)}section{padding:18px;border-bottom:1px solid var(--line)}h3{margin:0 0 14px;font-size:14px}label{display:block;font-size:12px;color:#b2c2d7;margin:13px 0 6px}input,select{width:100%}input[type=range]{accent-color:var(--c);padding:0;margin:9px 0;height:5px;cursor:pointer}.drop{padding:17px 5px;background:#142832;border:1px dashed #398078;width:100%;margin-bottom:9px;color:#83efde}.drop small{display:block;margin-top:5px}.assets{display:flex;gap:10px;margin:12px 0}.assets button{flex:1;padding:7px;font-size:12px}.assets img{width:100%;max-width:78px;display:block;aspect-ratio:1;object-fit:cover;margin:0 auto 6px}.poster{width:100%;padding:5px;font-size:12px}.poster img{width:100%;aspect-ratio:12/7;object-fit:cover;display:block;margin-bottom:4px}img:not([src]){display:none}article{display:flex;flex-direction:column;min-width:0}nav{padding:12px 16px;gap:5px}nav button,.flat{background:transparent;border-color:transparent;color:#aebed3;padding:7px 10px}.viewer{flex:1;min-height:0;position:relative;overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#23465966,#10182766 60%,#0d131e),linear-gradient(#43658222 1px,transparent 1px),linear-gradient(90deg,#43658222 1px,transparent 1px);background-size:auto,32px 32px,32px 32px}.viewer.light{background:#d8e0e8}.viewer:after{content:'';position:absolute;bottom:12%;width:100%;border-bottom:1px dashed #89c5da44;pointer-events:none}canvas{width:100%;height:100%;display:block;touch-action:none}#stage{cursor:grab}.badge{position:absolute;left:16px;top:14px;padding:5px 10px;background:#0b1327b0;color:#a1c5de;border-radius:5px;font:12px monospace;pointer-events:none}.tools{position:absolute;right:12px;bottom:13px}.timeline{background:#101823;padding:12px 18px;border-top:1px solid var(--line)}.timeline select{width:auto;max-width:34%}.timeline span{font:12px monospace}.timeline input{margin:14px 0 8px}#maps .row{margin:8px 0}.row span:first-child{min-width:48px;color:#bdcbda;font-size:13px}#maps select{flex:1;padding:8px;font:13px monospace}#maps button{padding:6px 9px}footer{padding:0 18px;height:38px;color:#a5b7cd;font-size:12px;border-top:1px solid var(--line);background:#101823}#status{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}dialog{width:min(640px,90vw);background:var(--bg);border:1px solid #36465d;border-radius:14px;color:white;padding:24px}dialog::backdrop{background:#030915bd}#crop{height:auto;max-height:53vh;width:auto;max-width:100%;margin:auto;cursor:move}#msg{white-space:pre-wrap;line-height:1.8;overflow-wrap:anywhere}#mask{position:fixed;inset:0;background:#0a1926e8;z-index:9;text-align:center;padding-top:36vh;color:var(--c);font-size:22px;pointer-events:none}#info{overflow-wrap:anywhere;margin-top:10px}#role{max-width:135px}.warn{color:#ffbd86}.logo{width:34px;height:34px}button:focus-visible{outline:2px solid var(--c)}@media(max-width:1050px){nav{padding:8px 4px}nav button{font-size:12px;padding:7px}section{padding:13px}.wide{display:none}}
 
 .imgOnly,.picture .rigOnly,.picture #models,.picture #auto,.picture #codes,.picture details,.emptyPicture main>aside:last-child,.emptyPicture article>*,.emptyPicture main>aside:first-child>section:not(#projectResources),.emptyPicture #imageControls,.emptyPicture #imageControls~*,.emptyPicture header button{display:none}
@@ -6,15 +6,44 @@
 .emptyPicture article:after{content:"将图片或动图拖到这里，或在左侧选择文件";color:#95a7bd;font-size:16px}
 #imageControls .row{margin:8px 0}#imageControls{overflow-wrap:anywhere}#imageControls button{padding:6px}
 #tabs{padding:12px;border-bottom:1px solid var(--line);gap:4px}#tabs button{padding:8px 3px;font-size:13px}
+#matte{width:min(930px,96vw);max-height:95vh}
+.matteGrid{display:grid;grid-template-columns:minmax(0,1fr) 234px;gap:18px;margin-bottom:10px}
+.mattePane{display:flex;align-items:center;justify-content:center;background:repeating-conic-gradient(#233043 0 25%,#16202f 0 50%) 0 0/24px 24px;min-height:270px;border-radius:8px}
+.mattePane[data-bg="1"]{background:#10151e}.mattePane[data-bg="2"]{background:#f1f2f4}
+.mattePane canvas{cursor:crosshair;width:auto;height:auto;max-width:100%;max-height:58vh}
+#matte input[type=checkbox]{width:auto;float:right;accent-color:var(--c)}
+#matte input[type=color]{padding:2px}#matte small{display:block;margin:6px 0}
+#matte .sub{margin:10px 0;color:var(--c)}
+#cutout{margin:7px 0;width:100%}
+.viewer.checkers{background:repeating-conic-gradient(#233043 0 25%,#16202f 0 50%) 0 0/24px 24px}
+
+#matte{width:min(1000px,97vw);padding:18px}
+#matte .mattePane{overflow:auto;min-width:0;height:clamp(270px,48vh,560px);justify-content:flex-start;align-items:flex-start;scrollbar-width:thin}
+#matte .mattePane canvas{margin:auto;flex:none;max-width:none;max-height:none;touch-action:none}
+#brushTools{margin-bottom:12px;flex-wrap:wrap}
+#brushTools input{max-width:180px;flex:1}#brushTools select{width:115px;margin-left:auto}
+#brushTools span{min-width:54px}#brushTools button{padding:7px 10px}
+#brushRing{pointer-events:none;position:absolute;border:1px solid white;border-radius:50%;box-shadow:0 0 0 1px #121b28;transform:translate(-50%,-50%)}
+#brushFrames[hidden]{display:none}#brushFrames input[type=range]{flex:1}
+#brushFrames label{margin:0}#brushFrames span{width:128px}
 </style>
 <header><svg class="logo" viewBox="0 0 36 36"><path fill="#66e6d1" d="M18 0L23 13 36 18 23 23 18 36 13 23 0 18 13 13Z"/><path fill="#101823" d="M18 10L26 18 18 26 10 18Z"/><circle cx="31" cy="5" r="3" fill="#dfb3ff"/></svg><b>星启 · 改模工坊</b><small class=wide>离线版　1.0</small><div class=grow></div><button id=help class=flat>使用说明</button><button id=check>检查资源</button><button id=folder>导出文件夹</button><button id=save class=primary>↓　导出 ZIP</button></header>
-<main><aside><div class=row id=tabs><button class="grow on" id=spineTab>Spine 模型</button><button class=grow id=imageTab>图片 / 动图</button></div><section id=projectResources><div class=rigOnly><h3>项目资源</h3><button class=drop id=open>＋　打开资源包<small>拖入 ZIP 或多选 JSON、Atlas、PNG</small></button><div class=row><button id=dir class=grow>选文件夹</button><button id=still class=grow>原画建包</button></div></div><div class=imgOnly><button class=drop id=imageOpen>＋　导入正面立绘<small>PNG · JPG · BMP · GIF<br>WebP · APNG · PNG 序列</small></button><button id=imageHelp class=flat>图片模式说明</button></div><div id=imageControls class=imgOnly></div><label>资源包名称</label><input id=name maxlength=80><div id=info class=sub></div><div id=models></div></section>
+<main><aside><div class=row id=tabs><button class="grow on" id=spineTab>Spine 模型</button><button class=grow id=imageTab>图片 / 动图</button></div><button id=import3 style="margin:10px 6% 0;width:88%;color:#80ead8">Blender · 导入 3D 模型</button><section id=projectResources><div class=rigOnly><h3>项目资源</h3><button class=drop id=open>＋　打开资源包<small>拖入 ZIP 或多选 JSON、Atlas、PNG</small></button><div class=row><button id=dir class=grow>选文件夹</button><button id=still class=grow>原画建包</button></div></div><div class=imgOnly><button class=drop id=imageOpen>＋　导入正面立绘<small>PNG · JPG · BMP · GIF<br>WebP · APNG · PNG 序列</small></button><button id=imageHelp class=flat>图片模式说明</button></div><div id=imageControls class=imgOnly></div><label>资源包名称</label><input id=name maxlength=80><div id=info class=sub></div><div id=models></div></section>
 <section id=cutin></section><section><h3>头像与海报</h3><div class=assets><button id=bagIcon><img>背包头像</button><button id=fightIcon><img style="border-radius:50%">战斗头像</button></div><button class=poster id=bagPoster><img>背包海报</button><p class=sub>点击图片替换或裁剪。头像可从海报取景。</p></section><section class=rigOnly><button id=example>重新打开示例</button></section></aside>
 <article><nav><button id=portrait>背包立绘</button><button id=front>敌方正面</button><button id=back>我方背面</button><div class=grow></div><button id=bg title="切换深浅背景">◐ 背景</button></nav><div class=viewer id=view><canvas id=stage></canvas><span class=badge id=tag></span><div class="row tools"><button id=minus>−</button><button id=zoom title="重置预览视角">100%</button><button id=plus>＋</button></div></div>
 <div class=timeline><div class=row><button id=play class=primary>Ⅱ</button><select id=clip title="预览动画"></select><div class=grow></div><span id=time></span><select id=speed><option>0.25×</option><option>0.5×</option><option selected>1×</option><option>1.5×</option></select></div><input id=seek type=range min=0 max=1000 value=0></div></article>
 <aside><section><div class=row><b class=grow>动作映射</b><button class=flat id=auto>自动匹配</button></div><div class=row style="margin:14px 0"><button id=mapfront class=grow>正面</button><button id=mapback class=grow>背面</button></div><div id=maps></div><details><summary class=sub>游戏动作编号</summary><div id=codes></div></details></section>
 <section><h3>游戏内尺寸</h3><div id=scales></div><small>脚底按待机姿势对齐。拖动画布只改变预览视角。</small></section><section class=sub id=notes></section></aside></main>
 <footer><strong>●　本地运行</strong><div class=grow id=status>正在准备示例…</div><span>星启资源包　Schema 1</span></footer>
+<dialog id=render3d><h3>Blender · 生成正背面动画</h3>
+<p>选择 PMD、GLB、FBX 或 BLEND。渲染完成后自动进入图片 / 动图模式。</p>
+<fieldset style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding:0;border:0">
+<label>待机采样<select id=count3><option value=1>静态单帧</option><option value=12>12 帧</option><option selected value=24>24 帧</option><option value=36>36 帧</option><option value=48>48 帧</option></select></label>
+<label>输出尺寸<select id=size3><option value=320>320 px</option><option selected value=500>500 px</option><option value=768>768 px</option><option value=1024>1024 px</option></select></label>
+<label>镜头角度<select id=angle3><option value=0>正对</option><option selected value=18>侧转 18°</option><option value=30>侧转 30°</option><option value=-18>反向 18°</option></select></label></fieldset>
+<p class=sub>PMD 使用日文骨名的挥手预设。BLEND 可用「待机」「攻击」「辅助」时间标记分段。其他模型采样当前动画，无动画时输出静帧。素材过大时图集会等比缩小。PMX 请先转成 Blender 工程。默认 12 FPS，可在图片页调整。</p>
+<p class=mint id=progress3 style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:150px;overflow:auto"></p>
+<div class=row><div class=grow></div><button id=cancel3>关闭</button><button id=go3 class=primary>选择模型并渲染</button></div></dialog>
 <dialog id=modal><h3 id=title></h3><div id=msg></div><div id=editor hidden><canvas id=crop></canvas><label>拖动调整取景 · 缩放</label><input id=mag type=range min=1 max=5 step=.01 value=1><div class=row><button id=replace>另选图片</button><button id=from>从海报取景</button><button id=remove>移除</button></div></div><br><div class=row><div class=grow></div><button id=close>关闭</button><button id=ok class=primary>应用裁剪</button></div></dialog><div id=mask hidden>松开以加载本地资源</div>
 <script>
 
@@ -267,7 +296,7 @@ let last=0;function tick(now){if(pack&&playing&&now-last>32){t=(t+Math.min(100,n
 $('clip').onchange=e=>choose(side,e.target.value);$('play').onclick=()=>{playing=!playing;redraw()};$('seek').oninput=e=>{playing=false;t=+e.target.value*duration/1000;redraw()};
 for(let s of sides)$(s).onclick=()=>choose(s);for(let s of ['front','back'])$('map'+s).onclick=()=>choose(s);
 $('auto').onclick=()=>{if(confirm('重新匹配会替换当前动作表，包含编号覆盖。继续吗？')){autoMap(pack);maps();choose(dir)}};
-$('bg').onclick=()=>$('view').classList.toggle('light');
+$('bg').onclick=()=>{let c=$('view').classList;if(c.contains('light'))c.replace('light','checkers');else if(c.contains('checkers'))c.remove('checkers');else c.add('light')};
 function zoomBy(f){zoom=Math.min(5,Math.max(.15,zoom*f));$('zoom').textContent=Math.round(zoom*100)+'%';redraw()}
 $('minus').onclick=()=>zoomBy(.85);$('plus').onclick=()=>zoomBy(1/.85);$('zoom').onclick=()=>{dx=dy=0;zoom=1;zoomBy(1)};canvas.onwheel=e=>{e.preventDefault();zoomBy(e.deltaY>0?.9:1/.9)};
 function drag(c,fn){c.onpointerdown=e=>{c.setPointerCapture(e.pointerId);let x=e.clientX,y=e.clientY;c.onpointermove=v=>{if(c.hasPointerCapture(v.pointerId)){fn((v.clientX-x)/c.clientWidth,(v.clientY-y)/c.clientHeight);x=v.clientX;y=v.clientY}}}}
@@ -356,17 +385,24 @@ async function inspectPictures(files){
  return {files,name,type,w,h,frames}
 }
 async function readFrames(src,fps,put){
+ if(src.processed){
+  for(let f of src.processed){
+   let im=await createImageBitmap(f.blob,src.x,src.y,src.w,src.h);
+   try{await put(im,src.type?f.delay:1/fps)}finally{im.close()}
+  }
+  return
+ }
  if(src.type){
   const reader=new ImageDecoder({data:await src.files[0].arrayBuffer(),type:src.type,preferAnimation:true});
   try{await reader.tracks.ready;
    for(let i=0;i<src.frames;i++){
     const {image}=await reader.decode({frameIndex:i});
-    try{put(image,image.duration>0?image.duration/1e6:0.1)}finally{image.close()}
+    try{await put(image,image.duration>0?image.duration/1e6:0.1)}finally{image.close()}
    }
   }finally{reader.close()}
  }else for(let f of src.files){
   let im=await createImageBitmap(f);
-  try{need(im.width===src.w&&im.height===src.h,'序列帧尺寸不一致，请统一画布尺寸');put(im,1/fps)}finally{im.close()}
+  try{need(im.width===src.w&&im.height===src.h,'序列帧尺寸不一致，请统一画布尺寸');await put(im,1/fps)}finally{im.close()}
  }
 }
 // Fit all frames into four 2048px pages. Two transparent pixels isolate adjacent frames.
@@ -484,7 +520,7 @@ async function preparePicture(doc,old){
  m.battle=await compileView(doc,'front',files,stats);
  m.portrait=doc.portrait.idle?await compileView(doc,'portrait',files,stats):{skeleton:m.battle.skeleton,atlas:m.battle.atlas};
  if(Object.keys(doc.back).length||doc.mirror&&!doc.back.idle)m.battleBack=await compileView(doc,'back',files,stats);
- let im=await createImageBitmap(doc.front.idle.files[0]);
+ let im=await firstPicture(doc.front.idle);
  let c=surface(512,512),s=Math.min(im.width,im.height);
  c.getContext('2d').drawImage(im,(im.width-s)/2,0,s,s,0,0,512,512);
  let icon=await png(c);
@@ -533,6 +569,287 @@ async function updatePicture(change,view='front',role='idle'){
 function addPicture(files,view='front',role='idle'){
  return updatePicture(async doc=>{doc[view][role]=await inspectPictures(files)},view,role)
 }
+// Work on original frames, never on the previous matte.
+let aiSession,releaseAI;
+async function predictMask(canvas){
+ if(!aiSession){
+  aiSession=(async()=>{
+   if(!window.ort)await new Promise((ok,no)=>{let script=el('script');script.src='./ort.wasm.min.js';script.onload=ok;script.onerror=()=>no(Error('本地推理组件加载失败'));document.head.append(script)});
+   ort.env.wasm.numThreads=1;ort.env.wasm.simd=true;ort.env.wasm.wasmPaths=new URL('./',location.href).href;
+   let r=await fetch('./u2netp.onnx');need(r.ok,'找不到本地分割模型');
+   return ort.InferenceSession.create(await r.arrayBuffer(),{executionProviders:['wasm']})
+  })().catch(e=>{aiSession=null;throw e})
+ }
+ clearTimeout(releaseAI);releaseAI=setTimeout(()=>{let previous=aiSession;aiSession=null;previous?.then(s=>s.release()).catch(()=>{})},90000);
+ const model=await aiSession,N=320,L=N*N,c=surface(N,N),g=c.getContext('2d');
+ g.drawImage(canvas,0,0,N,N);
+ let data=g.getImageData(0,0,N,N).data,input=new Float32Array(3*L),max=1;
+ for(let i=0;i<data.length;i+=4)max=Math.max(max,data[i],data[i+1],data[i+2]);
+ for(let j=0;j<3;j++)for(let i=0;i<L;i++)input[j*L+i]=(data[4*i+j]/max-[.485,.456,.406][j])/[.229,.224,.225][j];
+ let result=await model.run({[model.inputNames[0]]:new ort.Tensor('float32',input,[1,3,N,N])});
+ let a=result[model.outputNames[0]].data,lo=1,hi=0;
+ for(let v of a){lo=Math.min(lo,v);hi=Math.max(hi,v)}
+ need(hi-lo>.015,'未检测到清晰主体，试试手动取色');
+ let img=g.createImageData(N,N);
+ for(let i=0;i<L;i++)img.data[i*4+3]=255*(a[i]-lo)/(hi-lo);
+ g.putImageData(img,0,0);
+ let out=surface(canvas.width,canvas.height).getContext('2d');out.drawImage(c,0,0,canvas.width,canvas.height);
+ return out.getImageData(0,0,canvas.width,canvas.height).data
+}
+function borderColor(d,w,h){
+ let bins=new Map;
+ function add(i){
+  i*=4;if(d[i+3]<245)return;
+  let k=(d[i]>>4)*256+(d[i+1]>>4)*16+(d[i+2]>>4),b=bins.get(k)||[0,0,0,0];
+  for(let j=0;j<3;j++)b[j]+=d[i+j];b[3]++;bins.set(k,b)
+ }
+ for(let x=0;x<w;x++){add(x);add((h-1)*w+x)}
+ for(let y=1;y<h-1;y++){add(y*w);add((y+1)*w-1)}
+ let b=[...bins.values()].sort((a,b)=>b[3]-a[3])[0];
+ return b&&b[3]>(w+h)*.5?b.slice(0,3).map(v=>Math.round(v/b[3])):null
+}
+function removeColor(d,w,h,rgb,tol,soft,connected){
+ let queue=new Uint32Array(w*h),seen=new Uint8Array(w*h),size=0;
+ function visit(i){
+  if(seen[i])return;seen[i]=1;
+  let p=i*4,delta=Math.max(Math.abs(d[p]-rgb[0]),Math.abs(d[p+1]-rgb[1]),Math.abs(d[p+2]-rgb[2]));
+  if(d[p+3]&&delta>tol+soft)return;
+  queue[size++]=i;
+  if(!d[p+3])return;
+  let alpha=delta<=tol?0:(delta-tol)/soft;
+  if(alpha>0)for(let j=0;j<3;j++)d[p+j]=rgb[j]+(d[p+j]-rgb[j])/alpha;
+  d[p+3]*=alpha
+ }
+ if(!connected){for(let i=0;i<w*h;i++)visit(i);return}
+ for(let x=0;x<w;x++){visit(x);visit((h-1)*w+x)}
+ for(let y=0;y<h;y++){visit(y*w);visit((y+1)*w-1)}
+ for(let k=0;k<size;k++){
+  let i=queue[k],x=i%w;
+  if(x)visit(i-1);if(x<w-1)visit(i+1);if(i>=w)visit(i-w);if(i<w*(h-1))visit(i+w)
+ }
+}
+function eraseStroke(g,line,frame){
+ if(line.frame!==-1&&line.frame!==frame)return;
+ const p=line.points;g.save();g.globalCompositeOperation='destination-out';
+ g.lineWidth=line.size;g.lineCap=g.lineJoin='round';g.beginPath();
+ if(p.length===1){g.arc(...p[0],line.size/2,0,Math.PI*2);g.fill()}
+ else{g.moveTo(...p[0]);for(let i=1;i<p.length;i++)g.lineTo(...p[i]);g.stroke()}
+ g.restore()
+}
+async function matteFrame(canvas,cfg,cache,frame=0){
+ let w=canvas.width,h=canvas.height,g=canvas.getContext('2d',{willReadFrequently:true}),im=g.getImageData(0,0,w,h),d=im.data;
+ if(cfg.mode==='ai'){
+  let mask=await (cache.mask??=predictMask(canvas));
+  let soft=Math.max(.5,cfg.soft);
+  for(let i=3;i<d.length;i+=4)d[i]*=Math.max(0,Math.min(1,(mask[i]-cfg.threshold+soft)/(2*soft)))
+ }else if(cfg.mode!=='keep'){
+  let rgb=cfg.mode==='pick'?cfg.rgb:(cache.rgb??=borderColor(d,w,h));
+  need(rgb,'边缘没有明显的纯色背景，请手动取色，或选择智能抠图');
+  removeColor(d,w,h,rgb,cfg.tol,cfg.soft,cfg.connected)
+ }
+ g.putImageData(im,0,0);
+ if(cfg.strokes?.length){
+  for(let line of cfg.strokes)eraseStroke(g,line,frame);
+  d=g.getImageData(0,0,w,h).data
+ }
+ let l=w,r=-1,t=h,b=-1;
+ for(let y=0,i=3;y<h;y++)for(let x=0;x<w;x++,i+=4)if(d[i]>3){
+  l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,y);b=Math.max(b,y)
+ }
+ return [l,t,r,b]
+}
+function sourceCanvas(im,w,h){
+ let c=surface(w,h);c.getContext('2d',{willReadFrequently:true}).drawImage(im,0,0,w,h);return c
+}
+async function cutClip(raw,cfg,progress){
+ if(cfg.mode==='keep'&&!cfg.trim&&!cfg.strokes?.length)return raw;
+ const {w,h}=raw;
+ let l=w,t=h,r=-1,b=-1,frames=[],bytesUsed=0,shared={};
+ await readFrames(raw,24,async(im,delay)=>{
+  progress(frames.length+1);
+  let c=sourceCanvas(im,w,h),bounds=await matteFrame(c,cfg,cfg.mode==='auto'?shared:{},frames.length);
+  if(bounds[2]>=0){
+   l=Math.min(l,bounds[0]);t=Math.min(t,bounds[1]);r=Math.max(r,bounds[2]);b=Math.max(b,bounds[3])
+  }
+  let blob=await new Promise(ok=>c.toBlob(ok));c.width=1;
+  need(blob&&(bytesUsed+=blob.size)<=128*MB,'处理结果超过 128 MiB，请缩小素材或减少帧数');
+  frames.push({blob,delay})
+ });
+ need(r>=0,'处理后没有可见像素，请降低容差或切换抠图模式');
+ if(!cfg.trim){l=t=0;r=w-1;b=h-1}
+ return {...raw,raw,cfg,processed:frames,x:l,y:t,w:r-l+1,h:b-t+1}
+}
+async function firstPicture(src){
+ if(!src.processed)return createImageBitmap(src.files[0]);
+ return createImageBitmap(src.processed[0].blob,src.x,src.y,src.w,src.h)
+}
+function openCutout(doc){
+ const dlg=el('dialog'),box=el('div'),preview=el('canvas'),form=el('div'),which=el('select'),mode=el('select'),hint=el('small'),apply=el('button','应用到全部帧','primary'),close=el('button','取消'),background=el('button','切换背景'),swatch=el('input'),status=el('div','','sub');
+ const entries=[];
+ for(let [view,title] of [['front','正面'],['back','背面'],['portrait','背包']])for(let [role,src] of Object.entries(doc[view])){
+  which.add(new Option(title+' · '+roles[role]+' · '+src.frames+' 帧',entries.length));
+  if(view===side&&role===(clip.split('_').pop()||'idle'))which.value=String(entries.length);
+  entries.push({view,role,src})
+ }
+ for(let [id,label] of [['auto','纯色去除 · 自动识别边缘'],['pick','手动取色'],['ai','智能抠图 · 本地 AI'],['keep','保留原图']])mode.add(new Option(label,id));
+ dlg.id='matte';box.className='matteGrid';let pane=el('div','','mattePane');pane.append(preview);
+ box.append(pane,form);let actions=el('div','','row');actions.append(background,el('div','','grow'),close,apply);
+ dlg.append(el('h3','去除背景'),box,status,actions);document.body.append(dlg);
+ form.append(el('label','要处理的素材'),which,el('label','抠图方式'),mode,hint);
+ function field(label,type,max){
+  let row=el('label'),tag=el('span',label),input=el('input');input.type=type;if(max)input.max=max;
+  row.append(tag,input);form.append(row);input.describe=()=>tag.textContent=label+'　'+input.value;
+  return input
+ }
+ swatch.type='color';form.append(swatch);
+ let tol=field('颜色容差','range',150),threshold=field('主体阈值','range',245),soft=field('边缘柔化','range',90),connected=field('只去除边缘连通区域','checkbox'),trim=field('裁剪透明留白','checkbox');
+ let raw,source,cache,serial=0,busy=false,cancelled=false,theme=0;
+  const toolbar=el('div','','row'),erase=el('button','橡皮擦'),diam=el('input'),sizeLabel=el('span'),undo=el('button','撤销'),redo=el('button','重做'),reset=el('button','清除笔迹'),zoom=el('select'),ring=el('div'),frameRow=el('div','','row'),frameBar=el('input'),frameText=el('span'),every=el('input'),scope=el('label','同步擦除所有帧');
+ toolbar.id='brushTools';erase.id='eraser';diam.type='range';diam.min=1;diam.max=256;diam.value=20;diam.title='橡皮擦直径（原图像素）';
+ for(let n of [1,1.5,2,3,4,6,8,12,16])zoom.add(new Option(n===1?'适应窗口':(100*n)+'%',n));
+ zoom.title='相对预览缩放，也可滚轮缩放';toolbar.append(erase,diam,sizeLabel,undo,redo,reset,zoom);
+ frameBar.type='range';frameBar.min=1;frameBar.value=1;every.type='checkbox';scope.prepend(every);
+ frameRow.append(frameText,frameBar,scope);frameRow.id='brushFrames';ring.id='brushRing';
+ dlg.insertBefore(toolbar,box);dlg.insertBefore(frameRow,status);dlg.append(ring);
+ let strokes=[],future=[],frame=0,active=null,baseFrame=null,pan=null;
+ const on=()=>erase.classList.contains('on');
+ function sync(){
+  sizeLabel.textContent=diam.value+' px';undo.disabled=!strokes.length;redo.disabled=!future.length;reset.disabled=!strokes.length;
+  preview.style.cursor=on()?'none':'crosshair';ring.hidden=true;
+  frameText.textContent='第 '+(frame+1)+' / '+(raw?.frames||1)+' 帧';
+  erase.setAttribute('aria-pressed',String(on()));
+ }
+ function refresh(){
+  if(!baseFrame)return;
+  let g=preview.getContext('2d');g.clearRect(0,0,preview.width,preview.height);g.drawImage(baseFrame,0,0);
+  for(let line of strokes)eraseStroke(g,line,frame);
+  sync()
+ }
+ function fit(){
+  if(!raw)return;
+  let ratio=Math.min(pane.clientWidth/raw.w,pane.clientHeight/raw.h)*Number(zoom.value);
+  preview.style.width=raw.w*ratio+'px';preview.style.height=raw.h*ratio+'px';ring.hidden=true
+ }
+ let observer=new ResizeObserver(fit);observer.observe(pane);
+ zoom.onchange=fit;
+ pane.onwheel=e=>{
+  if(!raw||busy||active)return;e.preventDefault();
+  const b=preview.getBoundingClientRect(),x=(e.clientX-b.left)/b.width,y=(e.clientY-b.top)/b.height;
+  zoom.selectedIndex=Math.max(0,Math.min(zoom.length-1,zoom.selectedIndex+(e.deltaY<0?1:-1)));fit();
+  const a=preview.getBoundingClientRect();
+  pane.scrollLeft+=a.left+x*a.width-e.clientX;pane.scrollTop+=a.top+y*a.height-e.clientY
+ };
+ erase.onclick=()=>{
+  erase.classList.toggle('on');sync();
+  if(on()&&apply.disabled&&source){mode.value='keep';render()}
+  if(on())hint.textContent='按住左键擦除，滚轮缩放，右键拖动。'
+ };
+ diam.oninput=sync;
+ undo.onclick=()=>{if(strokes.length){future.push(strokes.pop());refresh()}};
+ redo.onclick=()=>{if(future.length){strokes.push(future.pop());refresh()}};
+ reset.onclick=()=>{future=strokes.slice().reverse();strokes=[];refresh()};
+ dlg.onkeydown=e=>{
+  if(busy||active)return;
+  if(e.ctrlKey&&['z','y'].includes(e.key.toLowerCase())){e.preventDefault();(e.shiftKey||e.key.toLowerCase()==='y'?redo:undo).click()}
+ };
+ function locate(e){
+  let b=preview.getBoundingClientRect(),d=+diam.value*b.width/preview.width;
+  if(on()&&!pan&&!busy){
+   let parent=dlg.getBoundingClientRect();
+   Object.assign(ring.style,{width:d+'px',height:d+'px',left:(e.clientX-parent.left+dlg.scrollLeft)+'px',top:(e.clientY-parent.top+dlg.scrollTop)+'px'});
+   ring.hidden=false
+  }
+  return [(e.clientX-b.left)*preview.width/b.width,(e.clientY-b.top)*preview.height/b.height]
+ }
+ preview.oncontextmenu=e=>e.preventDefault();
+ preview.onpointerdown=e=>{
+  if(!source||busy||active||pan)return;
+  if(e.button===2||e.button===1){pan=[e.clientX+pane.scrollLeft,e.clientY+pane.scrollTop];preview.setPointerCapture(e.pointerId);ring.hidden=true;return}
+  if(!on()||e.button!==0||!baseFrame||apply.disabled)return;
+  preview.setPointerCapture(e.pointerId);
+  active={frame:every.checked?-1:frame,size:+diam.value,points:[locate(e)]};strokes.push(active);future=[];
+  eraseStroke(preview.getContext('2d'),active,frame)
+ };
+ preview.onpointermove=e=>{
+  if(pan){pane.scrollLeft=pan[0]-e.clientX;pane.scrollTop=pan[1]-e.clientY;return}
+  const pt=locate(e);if(!active)return;
+  const prev=active.points.at(-1);if(Math.hypot(pt[0]-prev[0],pt[1]-prev[1])<.25)return;
+  active.points.push(pt);eraseStroke(preview.getContext('2d'),{...active,points:[prev,pt]},frame)
+ };
+ preview.onpointerleave=()=>ring.hidden=true;
+ preview.onlostpointercapture=()=>{pan=null;if(active){active=null;refresh()}};
+ frameBar.onchange=run(()=>load(true));
+ sync();
+
+ function config(){return {strokes:strokes.slice(),mode:mode.value,tol:+tol.value,threshold:+threshold.value,soft:+soft.value,connected:connected.checked,trim:trim.checked,rgb:swatch.value.slice(1).match(/../g).map(x=>parseInt(x,16))}}
+ async function render(){
+  if(!source||busy)return;
+  let token=++serial,cfg=config(),color=['auto','pick'].includes(cfg.mode);
+  for(let input of [tol,threshold,soft])input.describe();
+  tol.parentNode.hidden=connected.parentNode.hidden=!color;threshold.parentNode.hidden=cfg.mode!=='ai';soft.parentNode.hidden=cfg.mode==='keep';swatch.hidden=cfg.mode!=='pick';
+  hint.textContent=color?'点击预览图可从原图拾取背景色。':'ai'===cfg.mode?'复杂背景建议先预览。细发、武器和光效可能误删。':'保留原有透明度。';
+  status.textContent='正在生成预览…';apply.disabled=true;
+  let c=sourceCanvas(source,raw.w,raw.h);
+  try{
+   await matteFrame(c,{...cfg,strokes:[]},cache);if(token!==serial)return;
+   preview.width=raw.w;preview.height=raw.h;baseFrame=c;fit();refresh();if(on())hint.textContent='按住左键擦除，滚轮缩放，右键拖动。';
+   apply.disabled=false;status.textContent='预览 · '+raw.w+' × '+raw.h+(cfg.trim?'　所有帧将共用同一个裁剪框。':'　保留画布大小。')
+  }catch(e){
+   if(token!==serial)return;
+   preview.width=raw.w;preview.height=raw.h;baseFrame=null;fit();preview.getContext('2d').drawImage(source,0,0);status.textContent=e.message+'。可选择保留原图后手动擦除。'
+  }
+ }
+ async function load(changeFrame=false){
+  let token=++serial;source=null;apply.disabled=true;cache={};
+  let src=entries[+which.value].src;raw=src.raw||src;
+  baseFrame=null;
+  if(!changeFrame){
+   strokes=src.cfg?.strokes?.slice()||[];future=[];zoom.value='1';every.checked=false;
+   frameBar.max=raw.frames;frameBar.value=1;frameRow.hidden=raw.frames===1;
+   apply.textContent=raw.frames===1?'应用修改':'应用到全部帧'
+  }
+  frame=+frameBar.value-1;sync();
+  let im;
+  if(raw.type&&frame){
+   let reader=new ImageDecoder({data:await raw.files[0].arrayBuffer(),type:raw.type,preferAnimation:true});
+   try{await reader.tracks.ready;im=(await reader.decode({frameIndex:frame})).image}finally{reader.close()}
+  }else im=await createImageBitmap(raw.files[frame]);
+  if(token!==serial){im.close();return}
+  source=sourceCanvas(im,raw.w,raw.h);im.close();
+  if(changeFrame){await render();return}
+  let cfg=src.cfg||{},rgb=cfg.rgb||[255,255,255];
+  mode.value=cfg.mode||'auto';tol.value=cfg.tol??22;threshold.value=cfg.threshold??120;soft.value=cfg.soft??24;
+  connected.checked=cfg.connected??true;trim.checked=cfg.trim??true;
+  swatch.value='#'+rgb.map(v=>v.toString(16).padStart(2,'0')).join('');
+  render()
+ }
+ preview.onclick=e=>{
+  if(on()||!source||busy)return;
+  let box=preview.getBoundingClientRect(),px=source.getContext('2d').getImageData(Math.floor((e.clientX-box.left)*raw.w/box.width),Math.floor((e.clientY-box.top)*raw.h/box.height),1,1).data;
+  swatch.value='#'+[...px.slice(0,3)].map(v=>v.toString(16).padStart(2,'0')).join('');mode.value='pick';render()
+ };
+ background.onclick=()=>pane.dataset.bg=String(theme=(theme+1)%3);
+ which.onchange=run(()=>load(false));
+ let raf=0;for(let i of [mode,tol,threshold,soft,connected,trim,swatch])i.oninput=()=>{apply.disabled=true;cancelAnimationFrame(raf);raf=requestAnimationFrame(render)};
+ close.onclick=()=>{if(busy){cancelled=true;status.textContent='正在取消…'}else dlg.close()};
+ dlg.oncancel=e=>{if(busy){e.preventDefault();close.click()}};
+ let resume=playing;playing=false;
+ dlg.onclose=()=>{observer.disconnect();baseFrame=null;serial++;cancelAnimationFrame(raf);source=null;cache=null;dlg.remove();playing=resume};
+ apply.onclick=async()=>{
+  if(busy)return;
+  let {view,role}=entries[+which.value],cfg=config();
+  busy=true;cancelled=false;toolbar.inert=frameRow.inert=apply.disabled=form.inert=true;
+  try{
+   let next=await cutClip(raw,cfg,n=>{need(!cancelled,'已取消，原素材未变');status.textContent='处理第 '+n+' / '+raw.frames+' 帧…'});
+   need(!cancelled,'已取消，原素材未变');status.textContent='正在生成图集…';close.disabled=true;
+   await updatePicture(o=>o[view][role]=next,view,role);dlg.close()
+  }catch(e){status.textContent=e.message}
+  finally{busy=false;toolbar.inert=frameRow.inert=apply.disabled=form.inert=close.disabled=false}
+ };
+ dlg.showModal();run(load)()
+}
+
+
 function pictureControls(p){
  let doc=p.doc,box=$('imageControls');box.replaceChildren();
  function option(title,k,list){
@@ -547,9 +864,10 @@ function pictureControls(p){
   if(src){let del=el('button','×');del.title='恢复默认';del.onclick=run(()=>updatePicture(o=>delete o[view][role],view,role));row.append(del)}
   target.append(row);return row
  }
+ let cut=el('button','抠图 / 橡皮擦 / 裁剪','on');cut.id='cutout';cut.onclick=()=>openCutout(doc);box.append(cut);
  box.append(el('small',doc.front.idle.name+' · '+doc.front.idle.frames+' 帧'));
  source(box,'portrait','idle','背包');source(box,'back','idle','背面');
- box.append(el('small','建议使用透明背景。多选 PNG 按文件名数字顺序播放。'));
+ box.append(el('small','可为正背面和各个动作单独去除背景。多选 PNG 按文件名数字顺序播放。'));
  if(!doc.back.idle)option('我方未设置背面时','mirror',[[false,'沿用正面'],[true,'水平镜像']]);
  option('PNG 序列帧率','fps',[12,15,24,25,30,60].map(i=>[i,i+' FPS']));
  option('通用动作','style',[['melee','近战突进'],['ranged','远程光环'],['none','仅播放原图']]);
@@ -575,8 +893,59 @@ function pictureActions(){
 }
 $('imageTab').onclick=()=>toggleMode(true);$('spineTab').onclick=()=>toggleMode(false);
 $('imageOpen').onclick=()=>pick(imageTypes,f=>addPicture(f),false,true);
-$('imageHelp').onclick=()=>message('导入一张正面图即可导出。背包和我方默认共用正面，可单独设置。点击头像可重新取景。\n\nGIF、动态 WebP 和 APNG 按原始时间轴循环。多选 PNG 可制作序列动画。每组最多 300 帧，图集会按容量等比缩小。\n\n自定义动作优先播放原素材。正背面可分别设置。导出的 ZIP 可在 Spine 页继续编辑动作映射。','图片与动图');
+$('imageHelp').onclick=()=>message('导入正面图后点击「抠图 / 橡皮擦 / 裁剪」。支持本地 AI、纯色和手动取色。清除笔迹，选择保留原图并关闭裁剪可恢复原始素材。背包和我方默认共用正面，可单独设置。点击头像可重新取景。\n\nGIF、动态 WebP 和 APNG 按原始时间轴循环。多选 PNG 可制作序列动画。每组最多 300 帧，图集会按容量等比缩小。\n\n自定义动作优先播放原素材。正背面可分别设置。导出的 ZIP 可在 Spine 页继续编辑动作映射。','图片与动图');
 
+
+let renderBusy=false;
+const rd=$('render3d'),go3=$('go3'),cancel3=$('cancel3'),progress3=$('progress3');
+$('import3').onclick=()=>{
+ if(working||!pack)return;
+ progress3.textContent='仅选择可信文件。渲染在本机完成，不会上传模型。';
+ rd.showModal()
+};
+function renderState(b){
+ renderBusy=b;go3.disabled=b;rd.querySelector('fieldset').disabled=b;
+ cancel3.textContent=b?'停止渲染':'关闭';cancel3.disabled=false
+}
+cancel3.onclick=()=>{if(renderBusy){chrome.webview.postMessage('3D_STOP');cancel3.disabled=true}else rd.close()};
+rd.oncancel=e=>{if(renderBusy){e.preventDefault();cancel3.click()}};
+go3.onclick=run(()=>{
+ need(window.chrome?.webview,'请在星启内置工坊中使用 Blender');
+ if(imageDraft&&!confirm('导入成功后将替换当前图片草稿，未导出的编辑会丢失。继续吗？'))return;
+ renderState(true);progress3.textContent='请选择文件。正在等待 Blender 后台渲染正背面…';
+ chrome.webview.postMessage(['3D_START',$('count3').value,$('size3').value,$('angle3').value].join(' '))
+});
+async function receive3D(msg){
+ if(!renderBusy)return;
+ try{
+  if(msg==='3D_CANCEL'){progress3.textContent='已取消，原项目未变。';return}
+  if(msg.startsWith('3D_ERROR '))throw Error(msg.slice(9));
+  cancel3.disabled=true;progress3.textContent='正在合成透明序列和动作图集…';
+  let [,label,data]=msg.split(' '),decode=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)),name=dec.decode(decode(label));
+  let files=await unzip(decode(data)),doc={front:{},back:{},portrait:{},fps:12,mirror:false,style:'ranged',theme:'cyan',hover:false};
+  for(let view of ['front','back'])for(let role of ['idle','attack','cast']){
+   let head=view+(role==='idle'?'':role),list=[];
+   for(let [n,b] of files)if(new RegExp('^'+head+'[0-9]+[.]png$').test(n))list.push(new File([b],n,{type:'image/png'}));
+   if(list.length)doc[view][role]=await inspectPictures(list);
+   else need(role!=='idle','缺少'+view+'视角')
+  }
+  let sample=!!doc.front.attack&&['miku_v2','初音未来'].includes(name);
+  let p=await preparePicture(doc,null);p.m.name=sample?'初音未来':name.slice(0,80);
+  if(sample){
+   let im=p.images.get('body.png'),c=surface(512,512),g=c.getContext('2d'),w=im.width;
+   g.drawImage(im,.295*w,.006*w,.36*w,.36*w,0,0,512,512);
+   let bytes=await png(c);
+   for(let k of ['bagIcon','fightIcon']){
+    let n=p.m[k];p.images.get(n).close();p.images.set(n,await createImageBitmap(blob(bytes)));p.f.set(n,bytes)
+   }
+  }
+  if(!pictureMode)toggleMode(true);
+  imageDraft=p;document.body.classList.remove('emptyPicture');playing=true;setPack(p);choose('front','idle');
+  statusMsg(p.m.name+' · Blender 正背面已导入 · '+files.size+' 帧 · 可继续编辑与导出');rd.close()
+ }catch(e){progress3.textContent='导入失败　'+e.message}
+ finally{renderState(false)}
+}
+window.chrome?.webview?.addEventListener('message',e=>{if(typeof e.data==='string'&&e.data.startsWith('3D_'))receive3D(e.data)});
 
 $('example').onclick=run(async()=>{let demoPack=await parse(await unzip(Uint8Array.from(atob(demo),x=>x.charCodeAt(0))));if(pictureMode||working){dispose(demoPack);return}setPack(demoPack);statusMsg('示例 · 初音未来　拖入资源包开始编辑')});
 $('example').click();

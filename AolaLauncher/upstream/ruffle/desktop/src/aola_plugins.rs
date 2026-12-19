@@ -73,6 +73,7 @@ impl Default for PluginHost {
         host.register(Box::new(AllActivitiesPlugin::default()), true);
         host.register(Box::new(TeamPresetPlugin::default()), true);
         host.register(Box::new(CritStatsPlugin::default()), true);
+        host.register(Box::new(CustomScriptsPlugin::default()), true);
         host
     }
 }
@@ -1198,6 +1199,869 @@ impl AolaPlugin for CritStatsPlugin {
 pub fn plugins_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|root| PathBuf::from(root).join("AolaLauncherDev/Plugins"))
+}
+
+// ============================================================================
+// Built-in Plugin: Custom Scripts (`自定义脚本`)
+// ============================================================================
+
+const SCRIPT_CATEGORIES: [&str; 5] = ["日常", "活动", "商店", "剧情", "自定义"];
+
+#[derive(Clone, Debug)]
+pub struct CustomScriptEntry {
+    pub id: u64,
+    pub name: String,
+    pub category: String,
+    pub note: String,
+    pub code: String,
+    pub repeat: u32,
+    pub interval_ms: u32,
+    pub favorite: bool,
+    pub checked: bool,
+}
+
+impl CustomScriptEntry {
+    fn to_json(&self) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "category": self.category,
+            "note": self.note,
+            "code": self.code,
+            "repeat": self.repeat,
+            "interval_ms": self.interval_ms,
+            "favorite": self.favorite,
+        })
+    }
+
+    fn from_json(v: &Value, fallback_id: u64) -> Option<Self> {
+        let name = v.get("name")?.as_str()?.trim().to_string();
+        let code = v.get("code")?.as_str()?.to_string();
+        if name.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id: v.get("id").and_then(Value::as_u64).unwrap_or(fallback_id),
+            name,
+            category: v
+                .get("category")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("自定义")
+                .to_string(),
+            note: v
+                .get("note")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            code,
+            repeat: v
+                .get("repeat")
+                .and_then(Value::as_u64)
+                .map(|n| (n as u32).clamp(1, 200))
+                .unwrap_or(1),
+            interval_ms: v
+                .get("interval_ms")
+                .and_then(Value::as_u64)
+                .map(|n| (n as u32).min(60_000))
+                .unwrap_or(250),
+            favorite: v.get("favorite").and_then(Value::as_bool).unwrap_or(false),
+            checked: false,
+        })
+    }
+}
+
+fn parse_scripts_json(text: &str) -> Result<Vec<CustomScriptEntry>, String> {
+    let val: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let arr = val.as_array().ok_or("脚本文件应为 JSON 数组")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        if let Some(entry) = CustomScriptEntry::from_json(item, (idx + 1) as u64) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
+fn serialize_scripts_json(entries: &[CustomScriptEntry]) -> Result<String, String> {
+    let arr: Vec<Value> = entries.iter().map(CustomScriptEntry::to_json).collect();
+    serde_json::to_string_pretty(&arr).map_err(|e| e.to_string())
+}
+
+#[derive(Default)]
+struct CustomScriptLibrary {
+    loaded: bool,
+    next_id: u64,
+    entries: Vec<CustomScriptEntry>,
+}
+
+static CUSTOM_SCRIPTS_LIB: std::sync::OnceLock<std::sync::Mutex<CustomScriptLibrary>> =
+    std::sync::OnceLock::new();
+
+fn custom_scripts_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|root| PathBuf::from(root).join("AolaLauncherDev/custom_scripts.json"))
+}
+
+fn custom_scripts_lib() -> &'static std::sync::Mutex<CustomScriptLibrary> {
+    CUSTOM_SCRIPTS_LIB.get_or_init(|| std::sync::Mutex::new(CustomScriptLibrary::default()))
+}
+
+fn ensure_scripts_loaded_locked(lib: &mut CustomScriptLibrary) {
+    if lib.loaded {
+        return;
+    }
+    lib.loaded = true;
+    lib.next_id = 1;
+    if let Some(path) = custom_scripts_path()
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(list) = parse_scripts_json(&text)
+    {
+        lib.next_id = list.iter().map(|e| e.id).max().unwrap_or(0).saturating_add(1);
+        lib.entries = list;
+        return;
+    }
+    // First-run starter example so users can see the syntax immediately.
+    lib.entries.push(CustomScriptEntry {
+        id: 1,
+        name: "示例：消除加载转圈".to_string(),
+        category: "自定义".to_string(),
+        note: "演示脚本语法，可编辑或删除；支持从「开发者工具 -> 发包」一键存入抓包代码".to_string(),
+        code: "# 支持指令：|#send={...}  |#delay=500  |#scene=场景Key  |#panel=file|cls|data  |#clear_loading\n|#clear_loading".to_string(),
+        repeat: 1,
+        interval_ms: 250,
+        favorite: false,
+        checked: false,
+    });
+    lib.next_id = 2;
+}
+
+fn save_scripts_locked(lib: &CustomScriptLibrary) -> Result<(), String> {
+    let Some(path) = custom_scripts_path() else {
+        return Err("无法定位 LOCALAPPDATA 目录".into());
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serialize_scripts_json(&lib.entries)?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())
+}
+
+/// Called from `developer_panel.rs` to save captured packet code directly into the script library.
+pub fn save_script_from_developer(
+    name: String,
+    category: String,
+    code: String,
+    repeat: u32,
+    interval_ms: u32,
+) -> Result<String, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("请先填写脚本名称".into());
+    }
+    if code.trim().is_empty() {
+        return Err("发包文本为空，请先抓包并插入指令".into());
+    }
+    // Validate syntax before saving.
+    compile_custom_script(&name, &code, repeat, interval_ms, std::time::Instant::now())?;
+    let mut lib = custom_scripts_lib()
+        .lock()
+        .map_err(|_| "脚本库锁异常".to_string())?;
+    ensure_scripts_loaded_locked(&mut lib);
+    let cat = if category.trim().is_empty() {
+        "自定义".to_string()
+    } else {
+        category.trim().to_string()
+    };
+    if let Some(existing) = lib.entries.iter_mut().find(|e| e.name == name) {
+        existing.category = cat;
+        existing.code = code;
+        existing.repeat = repeat.clamp(1, 200);
+        existing.interval_ms = interval_ms.min(60_000);
+    } else {
+        let id = lib.next_id;
+        lib.next_id = lib.next_id.saturating_add(1);
+        lib.entries.push(CustomScriptEntry {
+            id,
+            name: name.clone(),
+            category: cat,
+            note: "来自开发者工具抓包".to_string(),
+            code,
+            repeat: repeat.clamp(1, 200),
+            interval_ms: interval_ms.min(60_000),
+            favorite: false,
+            checked: false,
+        });
+    }
+    save_scripts_locked(&lib)?;
+    Ok(format!("已将「{name}」保存到自定义脚本库"))
+}
+
+fn compile_custom_script(
+    script_name: &str,
+    code: &str,
+    repeat: u32,
+    interval_ms: u32,
+    start_at: std::time::Instant,
+) -> Result<(Vec<ruffle_core::aola_packet_tap::QueuedScriptAction>, std::time::Instant), String> {
+    use ruffle_core::aola_packet_tap::{QueuedScriptAction, ScriptActionKind};
+    enum Step {
+        Delay(u64),
+        Action(ScriptActionKind),
+    }
+
+    let mut steps = Vec::new();
+    for (idx, raw_line) in code.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        if let Some(ms_str) = line.strip_prefix("|#delay=") {
+            let ms = ms_str
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("第 {} 行延时格式无效", idx + 1))?;
+            steps.push(Step::Delay(ms.min(60_000)));
+            continue;
+        }
+        if let Some(scene) = line.strip_prefix("|#scene=") {
+            let key = scene.trim();
+            if key.is_empty() {
+                return Err(format!("第 {} 行 |#scene= 缺少场景 Key", idx + 1));
+            }
+            steps.push(Step::Action(ScriptActionKind::Scene(key.to_string())));
+            continue;
+        }
+        if let Some(panel_spec) = line.strip_prefix("|#panel=") {
+            let parts: Vec<&str> = panel_spec.split('|').map(str::trim).collect();
+            if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+                return Err(format!(
+                    "第 {} 行 |#panel= 格式应为 file|cls 或 file|cls|data",
+                    idx + 1
+                ));
+            }
+            let data = parts.get(2).copied().unwrap_or("").to_string();
+            steps.push(Step::Action(ScriptActionKind::Panel {
+                file: parts[0].to_string(),
+                cls: parts[1].to_string(),
+                show_panel_data: data,
+            }));
+            continue;
+        }
+        if line == "|#clear_loading" {
+            steps.push(Step::Action(ScriptActionKind::ClearLoading));
+            continue;
+        }
+        let json_str = line.strip_prefix("|#send=").unwrap_or(line).trim();
+        let val: serde_json::Value = serde_json::from_str(json_str)
+            .map_err(|e| format!("第 {} 行 JSON 无效：{e}", idx + 1))?;
+        let cmd = val
+            .get("cmd")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("第 {} 行缺少字符串字段 cmd", idx + 1))?
+            .to_string();
+        let id = val
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| format!("第 {} 行缺少整数扩展号 id", idx + 1))? as i32;
+        let param = val
+            .get("param")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        steps.push(Step::Action(ScriptActionKind::Send { id, cmd, param }));
+    }
+
+    let action_per_round = steps.iter().filter(|s| matches!(s, Step::Action(_))).count();
+    if action_per_round == 0 {
+        return Err("脚本中没有可执行指令（例如 |#send={...} / |#scene=... / |#panel=...）".into());
+    }
+
+    let reps = repeat.clamp(1, 200);
+    let total_actions = action_per_round.saturating_mul(reps as usize);
+    let gap = std::time::Duration::from_millis(u64::from(interval_ms));
+    let mut cursor = start_at;
+    let mut out = Vec::with_capacity(total_actions + 1);
+    let mut step_num = 0usize;
+
+    for r in 0..reps {
+        if r > 0 && interval_ms > 0 {
+            cursor += gap;
+        }
+        for step in &steps {
+            match step {
+                Step::Delay(ms) => cursor += std::time::Duration::from_millis(*ms),
+                Step::Action(kind) => {
+                    step_num += 1;
+                    out.push(QueuedScriptAction {
+                        script_name: script_name.to_string(),
+                        step_index: step_num,
+                        step_total: total_actions,
+                        kind: kind.clone(),
+                        run_at: cursor,
+                    });
+                    if interval_ms > 0 {
+                        cursor += gap;
+                    }
+                }
+            }
+        }
+    }
+    out.push(QueuedScriptAction {
+        script_name: script_name.to_string(),
+        step_index: total_actions,
+        step_total: total_actions,
+        kind: ScriptActionKind::StatusNote(format!("脚本：{script_name} 执行完毕")),
+        run_at: cursor,
+    });
+    Ok((out, cursor))
+}
+
+#[derive(Default)]
+struct CustomScriptsPlugin {
+    search: String,
+    /// "" = 全部, "__fav__" = 收藏, otherwise category name
+    category_filter: String,
+    editing_id: Option<u64>,
+    editor_open: bool,
+    edit_name: String,
+    edit_category: String,
+    edit_note: String,
+    edit_code: String,
+    edit_repeat: u32,
+    edit_interval_ms: u32,
+    local_status: String,
+}
+
+impl CustomScriptsPlugin {
+    fn open_new_editor(&mut self) {
+        self.editing_id = None;
+        self.editor_open = true;
+        self.edit_name.clear();
+        self.edit_category = "自定义".to_string();
+        self.edit_note.clear();
+        self.edit_code.clear();
+        self.edit_repeat = 1;
+        self.edit_interval_ms = 250;
+    }
+
+    fn open_edit_editor(&mut self, entry: &CustomScriptEntry) {
+        self.editing_id = Some(entry.id);
+        self.editor_open = true;
+        self.edit_name = entry.name.clone();
+        self.edit_category = entry.category.clone();
+        self.edit_note = entry.note.clone();
+        self.edit_code = entry.code.clone();
+        self.edit_repeat = entry.repeat.max(1);
+        self.edit_interval_ms = entry.interval_ms;
+    }
+}
+
+impl AolaPlugin for CustomScriptsPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "xingqi.custom_scripts".to_string(),
+            name: "自定义脚本".to_string(),
+            version: "1.0.0".to_string(),
+            api_version: PLUGIN_API_VERSION,
+            description: "管理并批量执行自定义发包/切图/活动脚本，支持直接导入开发者工具拦截的代码。".to_string(),
+            permissions: vec![Permission::BattleReadOnly],
+        }
+    }
+
+    fn on_battle_snapshot(&mut self, _units: &Value) {}
+
+    fn on_battle_reset(&mut self) {}
+
+    fn panel_tab_label(&self) -> Option<String> {
+        Some("自定义脚本".to_string())
+    }
+
+    fn render_panel(&mut self, ui: &mut egui::Ui) {
+        if let Ok(mut lib) = custom_scripts_lib().lock() {
+            ensure_scripts_loaded_locked(&mut lib);
+        }
+
+        let socket_ready = ruffle_core::aola_packet_tap::is_online_socket_ready();
+        let (pending_cnt, queue_status) = ruffle_core::aola_packet_tap::script_queue_status();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("自定义脚本");
+            ui.separator();
+            if socket_ready {
+                ui.colored_label(egui::Color32::from_rgb(120, 220, 150), "● 已连接游戏 Socket");
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(240, 180, 90),
+                    "○ 等待游戏登录（进入游戏后自动就绪）",
+                );
+            }
+            if pending_cnt > 0 {
+                ui.separator();
+                ui.colored_label(
+                    egui::Color32::from_rgb(130, 195, 255),
+                    format!("队列剩余 {pending_cnt} 步"),
+                );
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // Search & Category filter row
+        ui.horizontal_wrapped(|ui| {
+            ui.label("搜索：");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(170.0)
+                    .hint_text("按脚本名或备注搜索..."),
+            );
+            ui.separator();
+            if ui
+                .selectable_label(self.category_filter.is_empty(), "全部")
+                .clicked()
+            {
+                self.category_filter.clear();
+            }
+            if ui
+                .selectable_label(self.category_filter == "__fav__", "★ 收藏")
+                .clicked()
+            {
+                self.category_filter = "__fav__".to_string();
+            }
+            for cat in SCRIPT_CATEGORIES {
+                if ui
+                    .selectable_label(self.category_filter == cat, cat)
+                    .clicked()
+                {
+                    self.category_filter = cat.to_string();
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // Batch action toolbar
+        let checked_count = custom_scripts_lib()
+            .lock()
+            .map_or(0, |lib| lib.entries.iter().filter(|e| e.checked).count());
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    checked_count > 0,
+                    egui::Button::new(format!("▶ 执行已勾选 ({checked_count})")),
+                )
+                .clicked()
+            {
+                let selected: Vec<CustomScriptEntry> = custom_scripts_lib()
+                    .lock()
+                    .map(|lib| lib.entries.iter().filter(|e| e.checked).cloned().collect())
+                    .unwrap_or_default();
+                let mut cursor = std::time::Instant::now();
+                let mut all_actions = Vec::new();
+                let mut err_msg = None;
+                for entry in &selected {
+                    match compile_custom_script(
+                        &entry.name,
+                        &entry.code,
+                        entry.repeat,
+                        entry.interval_ms,
+                        cursor,
+                    ) {
+                        Ok((mut acts, next_cursor)) => {
+                            all_actions.append(&mut acts);
+                            cursor = next_cursor + std::time::Duration::from_millis(300);
+                        }
+                        Err(e) => {
+                            err_msg = Some(format!("「{}」解析失败：{e}", entry.name));
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err_msg {
+                    self.local_status = e;
+                } else {
+                    let total_steps = all_actions.len();
+                    ruffle_core::aola_packet_tap::enqueue_script_actions(all_actions);
+                    self.local_status = format!(
+                        "已提交 {} 个脚本（共 {} 步）到执行队列",
+                        selected.len(),
+                        total_steps
+                    );
+                }
+            }
+
+            if ui
+                .add_enabled(pending_cnt > 0, egui::Button::new("⏹ 停止队列"))
+                .clicked()
+            {
+                ruffle_core::aola_packet_tap::clear_script_actions();
+                self.local_status = "已停止脚本执行队列".to_string();
+            }
+
+            if ui.button("＋ 新建脚本").clicked() {
+                self.open_new_editor();
+            }
+
+            if ui.button("导入").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON 脚本包", &["json"])
+                    .pick_file()
+            {
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|txt| parse_scripts_json(&txt))
+                {
+                    Ok(imported) => {
+                        if let Ok(mut lib) = custom_scripts_lib().lock() {
+                            let mut added = 0usize;
+                            for mut item in imported {
+                                item.id = lib.next_id;
+                                lib.next_id = lib.next_id.saturating_add(1);
+                                item.checked = false;
+                                lib.entries.push(item);
+                                added += 1;
+                            }
+                            let _ = save_scripts_locked(&lib);
+                            self.local_status = format!("已导入 {added} 条脚本");
+                        }
+                    }
+                    Err(e) => self.local_status = format!("导入失败：{e}"),
+                }
+            }
+
+            if ui.button("导出").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("xingqi-scripts.json")
+                    .add_filter("JSON 脚本包", &["json"])
+                    .save_file()
+            {
+                if let Ok(lib) = custom_scripts_lib().lock() {
+                    self.local_status = match serialize_scripts_json(&lib.entries)
+                        .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => format!("已导出 {} 条脚本到 {}", lib.entries.len(), path.display()),
+                        Err(e) => format!("导出失败：{e}"),
+                    };
+                }
+            }
+        });
+
+        // Inline Script Editor
+        if self.editor_open {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.strong(if self.editing_id.is_some() {
+                        "编辑脚本"
+                    } else {
+                        "新建脚本"
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("名称：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_name)
+                                .desired_width(160.0)
+                                .hint_text("例如：购买高级活力豆*99"),
+                        );
+                        ui.label("分类：");
+                        egui::ComboBox::from_id_salt("custom-script-cat")
+                            .selected_text(&self.edit_category)
+                            .show_ui(ui, |ui| {
+                                for cat in SCRIPT_CATEGORIES {
+                                    ui.selectable_value(
+                                        &mut self.edit_category,
+                                        cat.to_string(),
+                                        cat,
+                                    );
+                                }
+                            });
+                        ui.label("循环：");
+                        ui.add(
+                            egui::DragValue::new(&mut self.edit_repeat)
+                                .range(1..=200)
+                                .suffix(" 次"),
+                        );
+                        ui.label("间隔：");
+                        ui.add(
+                            egui::DragValue::new(&mut self.edit_interval_ms)
+                                .range(0..=10000)
+                                .speed(50)
+                                .suffix(" ms"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("备注：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_note)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("可选备注说明"),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak("快捷插入：");
+                        let append_line = |buf: &mut String, line: &str| {
+                            if !buf.is_empty() && !buf.ends_with('\n') {
+                                buf.push('\n');
+                            }
+                            buf.push_str(line);
+                        };
+                        if ui.small_button("+ 延时500ms").clicked() {
+                            append_line(&mut self.edit_code, "|#delay=500");
+                        }
+                        if ui.small_button("+ 切地图").clicked() {
+                            append_line(&mut self.edit_code, "|#scene=maincity");
+                        }
+                        if ui.small_button("+ 开活动面板").clicked() {
+                            append_line(&mut self.edit_code, "|#panel=file|cls|data");
+                        }
+                        if ui.small_button("+ 消转圈").clicked() {
+                            append_line(&mut self.edit_code, "|#clear_loading");
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.edit_code)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(7)
+                            .hint_text(
+                                "直接粘贴开发者工具抓到的指令，每行一条：\n|#send={\"cmd\":\"1404\",\"id\":13,\"param\":{}}\n|#delay=500\n|#scene=场景Key\n|#panel=file|cls|data\n|#clear_loading",
+                            ),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("保存脚本").clicked() {
+                            let name = self.edit_name.trim().to_string();
+                            if name.is_empty() {
+                                self.local_status = "保存失败：脚本名称不能为空".to_string();
+                            } else if let Err(e) = compile_custom_script(
+                                &name,
+                                &self.edit_code,
+                                self.edit_repeat,
+                                self.edit_interval_ms,
+                                std::time::Instant::now(),
+                            ) {
+                                self.local_status = format!("脚本语法错误：{e}");
+                            } else if let Ok(mut lib) = custom_scripts_lib().lock() {
+                                if let Some(eid) = self.editing_id {
+                                    if let Some(target) = lib.entries.iter_mut().find(|e| e.id == eid) {
+                                        target.name = name.clone();
+                                        target.category = self.edit_category.clone();
+                                        target.note = self.edit_note.trim().to_string();
+                                        target.code = self.edit_code.clone();
+                                        target.repeat = self.edit_repeat.clamp(1, 200);
+                                        target.interval_ms = self.edit_interval_ms;
+                                    }
+                                } else {
+                                    let id = lib.next_id;
+                                    lib.next_id = lib.next_id.saturating_add(1);
+                                    lib.entries.push(CustomScriptEntry {
+                                        id,
+                                        name: name.clone(),
+                                        category: self.edit_category.clone(),
+                                        note: self.edit_note.trim().to_string(),
+                                        code: self.edit_code.clone(),
+                                        repeat: self.edit_repeat.clamp(1, 200),
+                                        interval_ms: self.edit_interval_ms,
+                                        favorite: false,
+                                        checked: false,
+                                    });
+                                }
+                                match save_scripts_locked(&lib) {
+                                    Ok(()) => {
+                                        self.local_status = format!("已保存脚本「{name}」");
+                                        self.editor_open = false;
+                                    }
+                                    Err(e) => self.local_status = format!("写入文件失败：{e}"),
+                                }
+                            }
+                        }
+                        if ui.button("测试运行").clicked() {
+                            let name = if self.edit_name.trim().is_empty() {
+                                "临时脚本"
+                            } else {
+                                self.edit_name.trim()
+                            };
+                            match compile_custom_script(
+                                name,
+                                &self.edit_code,
+                                self.edit_repeat,
+                                self.edit_interval_ms,
+                                std::time::Instant::now(),
+                            ) {
+                                Ok((acts, _)) => {
+                                    let n = acts.len();
+                                    ruffle_core::aola_packet_tap::enqueue_script_actions(acts);
+                                    self.local_status =
+                                        format!("已提交「{name}」（{n} 步）到执行队列");
+                                }
+                                Err(e) => self.local_status = format!("脚本解析失败：{e}"),
+                            }
+                        }
+                        if ui.button("取消").clicked() {
+                            self.editor_open = false;
+                        }
+                    });
+                });
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+
+        // Snapshot filtered entries (favorites pinned first)
+        let query = self.search.trim().to_ascii_lowercase();
+        let cat_filter = self.category_filter.clone();
+        let mut rows: Vec<CustomScriptEntry> = custom_scripts_lib()
+            .lock()
+            .map(|lib| {
+                lib.entries
+                    .iter()
+                    .filter(|e| {
+                        let cat_ok = if cat_filter.is_empty() {
+                            true
+                        } else if cat_filter == "__fav__" {
+                            e.favorite
+                        } else {
+                            e.category == cat_filter
+                        };
+                        if !cat_ok {
+                            return false;
+                        }
+                        if query.is_empty() {
+                            return true;
+                        }
+                        e.name.to_ascii_lowercase().contains(&query)
+                            || e.note.to_ascii_lowercase().contains(&query)
+                            || e.category.to_ascii_lowercase().contains(&query)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        rows.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| a.id.cmp(&b.id)));
+
+        let mut toggle_fav: Option<u64> = None;
+        let mut toggle_check: Option<(u64, bool)> = None;
+        let mut run_one: Option<CustomScriptEntry> = None;
+        let mut edit_one: Option<CustomScriptEntry> = None;
+        let mut delete_one: Option<u64> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("custom-scripts-list")
+            .max_height(320.0)
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.add_space(12.0);
+                    ui.weak("暂无匹配的脚本。可点击上方「＋ 新建脚本」，或在「开发者工具 -> 发包」抓包后一键存入脚本库。");
+                    return;
+                }
+                for entry in &rows {
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let star = if entry.favorite { "★" } else { "☆" };
+                                if ui
+                                    .small_button(star)
+                                    .on_hover_text("收藏置顶")
+                                    .clicked()
+                                {
+                                    toggle_fav = Some(entry.id);
+                                }
+                                let mut chk = entry.checked;
+                                if ui.checkbox(&mut chk, "").changed() {
+                                    toggle_check = Some((entry.id, chk));
+                                }
+                                ui.strong(&entry.name);
+                                ui.weak(format!("[{}]", entry.category));
+                                if entry.repeat > 1 {
+                                    ui.weak(format!("×{}", entry.repeat));
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("删除").clicked() {
+                                            delete_one = Some(entry.id);
+                                        }
+                                        if ui.small_button("编辑").clicked() {
+                                            edit_one = Some(entry.clone());
+                                        }
+                                        if ui.small_button("▶ 运行").clicked() {
+                                            run_one = Some(entry.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            if !entry.note.is_empty() {
+                                ui.weak(&entry.note);
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+
+        // Apply row actions
+        if let Some(id) = toggle_fav
+            && let Ok(mut lib) = custom_scripts_lib().lock()
+        {
+            if let Some(e) = lib.entries.iter_mut().find(|x| x.id == id) {
+                e.favorite = !e.favorite;
+            }
+            let _ = save_scripts_locked(&lib);
+        }
+        if let Some((id, chk)) = toggle_check
+            && let Ok(mut lib) = custom_scripts_lib().lock()
+        {
+            if let Some(e) = lib.entries.iter_mut().find(|x| x.id == id) {
+                e.checked = chk;
+            }
+        }
+        if let Some(entry) = run_one {
+            match compile_custom_script(
+                &entry.name,
+                &entry.code,
+                entry.repeat,
+                entry.interval_ms,
+                std::time::Instant::now(),
+            ) {
+                Ok((acts, _)) => {
+                    let n = acts.len();
+                    ruffle_core::aola_packet_tap::enqueue_script_actions(acts);
+                    self.local_status = format!("已开始执行「{}」（{} 步）", entry.name, n);
+                }
+                Err(e) => self.local_status = format!("「{}」解析失败：{e}", entry.name),
+            }
+        }
+        if let Some(entry) = edit_one {
+            self.open_edit_editor(&entry);
+        }
+        if let Some(id) = delete_one
+            && let Ok(mut lib) = custom_scripts_lib().lock()
+        {
+            lib.entries.retain(|x| x.id != id);
+            let _ = save_scripts_locked(&lib);
+            if self.editing_id == Some(id) {
+                self.editor_open = false;
+            }
+            self.local_status = "已删除脚本".to_string();
+        }
+
+        // Bottom live status bar (like MyPro's bottom execution status bar)
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let display_msg = if !queue_status.is_empty() {
+                        queue_status.as_str()
+                    } else if !self.local_status.is_empty() {
+                        self.local_status.as_str()
+                    } else {
+                        "就绪：勾选脚本批量执行，或从「开发者工具 -> 发包」存入抓包脚本"
+                    };
+                    ui.label(display_msg);
+                });
+            });
+    }
 }
 
 struct ExternalPlugin {

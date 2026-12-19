@@ -29,6 +29,8 @@ struct Panel {
     cached_records: Vec<PacketRecord>,
     cached_dropped: u64,
     cached_capacity: usize,
+    save_script_name: String,
+    save_script_cat: String,
 }
 
 impl Default for Panel {
@@ -52,6 +54,8 @@ impl Default for Panel {
             cached_records: Vec::new(),
             cached_dropped: 0,
             cached_capacity: aola_packet_tap::DEFAULT_CAPACITY,
+            save_script_name: String::new(),
+            save_script_cat: "自定义".to_string(),
         }
     }
 }
@@ -552,6 +556,37 @@ fn show_compose(ui: &mut egui::Ui, panel: &mut Panel) {
             };
         }
         ui.checkbox(&mut panel.show_converter, "格式互转工具");
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("存入脚本库：");
+        ui.add(
+            egui::TextEdit::singleline(&mut panel.save_script_name)
+                .desired_width(150.0)
+                .hint_text("脚本名称，如：每日活跃"),
+        );
+        egui::ComboBox::from_id_salt("dev-save-script-cat")
+            .selected_text(&panel.save_script_cat)
+            .show_ui(ui, |ui| {
+                for cat in ["日常", "活动", "商店", "剧情", "自定义"] {
+                    ui.selectable_value(&mut panel.save_script_cat, cat.to_string(), cat);
+                }
+            });
+        if ui.button("保存到自定义脚本").clicked() {
+            match crate::aola_plugins::save_script_from_developer(
+                panel.save_script_name.clone(),
+                panel.save_script_cat.clone(),
+                panel.script_text.clone(),
+                panel.repeat_count,
+                panel.interval_ms,
+            ) {
+                Ok(msg) => {
+                    panel.status = msg;
+                    panel.save_script_name.clear();
+                }
+                Err(e) => panel.status = format!("存入脚本库失败：{e}"),
+            }
+        }
     });
 
     if panel.show_converter {

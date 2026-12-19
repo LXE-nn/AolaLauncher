@@ -44,6 +44,7 @@ thread_local! {
     static LIVE_BATTLE_VER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SIDE_FILTER: std::cell::Cell<SideFilter> = const { std::cell::Cell::new(SideFilter::All) };
     static SHOW_BAG_PETS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static APPLY_ATTR_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AVATAR_TEX: RefCell<std::collections::HashMap<i64, egui::TextureHandle>> = RefCell::new(std::collections::HashMap::new());
     static AVATAR_FETCHED: RefCell<std::collections::HashSet<i64>> = RefCell::new(std::collections::HashSet::new());
     static RECORD: RefCell<Option<Recording>> = const { RefCell::new(None) };
@@ -486,6 +487,84 @@ fn battle_visuals_controls(ui: &mut egui::Ui) {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or(bg_path);
             ui.weak(format!("当前文件：{fname}  ·  {bg_status}"));
+        }
+    });
+
+    ui.add_space(10.0);
+    glass_card(ui).show(ui, |ui| {
+        let (mut bgm_cfg, mut previewing, is_playing, bgm_err) = crate::aola_bgm::current_config();
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("自定义 BGM");
+            ui.weak("（支持本地 MP3 / WAV / WMA，循环播放）");
+            if is_playing {
+                ui.colored_label(egui::Color32::from_rgb(120, 220, 150), "♪ 播放中");
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut bgm_cfg.enabled, "启用自定义 BGM").changed() {
+                changed = true;
+            }
+            ui.separator();
+            if ui.selectable_label(bgm_cfg.mode == 0, "仅战斗中").clicked() {
+                bgm_cfg.mode = 0;
+                changed = true;
+            }
+            if ui.selectable_label(bgm_cfg.mode == 1, "全局循环").clicked() {
+                bgm_cfg.mode = 1;
+                changed = true;
+            }
+            ui.separator();
+            if ui
+                .checkbox(&mut bgm_cfg.mute_game_while_playing, "播放时静音游戏原声")
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("选择音频文件...").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("音频文件 (MP3 / WAV / WMA)", &["mp3", "wav", "wma", "mid"])
+                    .pick_file()
+            {
+                bgm_cfg.path = path.display().to_string();
+                bgm_cfg.enabled = true;
+                changed = true;
+            }
+            if !bgm_cfg.path.is_empty() {
+                let preview_label = if previewing { "⏹ 停止试听" } else { "▶ 试听" };
+                if ui.button(preview_label).clicked() {
+                    previewing = !previewing;
+                    crate::aola_bgm::set_previewing(previewing);
+                }
+                if ui.button("清除 BGM").clicked() {
+                    crate::aola_bgm::clear_path();
+                    changed = false;
+                }
+            }
+            ui.separator();
+            ui.label("音量：");
+            if ui
+                .add(egui::Slider::new(&mut bgm_cfg.volume, 0..=100).suffix("%"))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        if changed {
+            crate::aola_bgm::update_config(bgm_cfg.clone());
+        }
+        if !bgm_cfg.path.is_empty() {
+            let fname = std::path::Path::new(&bgm_cfg.path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or(bgm_cfg.path);
+            ui.weak(format!("当前音频：{fname}"));
+        }
+        if !bgm_err.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(245, 130, 120), bgm_err);
         }
     });
 
@@ -1038,7 +1117,36 @@ fn show_battle_data(
             });
 
             ui.add_space(10.0);
-            ui.strong("五项基础属性");
+            let mut apply_stage = APPLY_ATTR_STAGE.get();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("五项基础属性");
+                ui.separator();
+                ui.checkbox(&mut apply_stage, "叠加属性等级修正")
+                    .on_hover_text(
+                        "攻击/特攻/防御/特防：正等级 × (4+n)/4，负等级 × 4/(4-n)\n速度：正等级 × (3+n)/3，负等级 × 3/(3-n)",
+                    );
+            });
+            APPLY_ATTR_STAGE.set(apply_stage);
+
+            let apply_stage_mul = |stat_key: &str, raw: f64, stage: i64| -> i64 {
+                if stage == 0 {
+                    return raw.round() as i64;
+                }
+                let n = stage as f64;
+                let mult = if stat_key == "speed" {
+                    if stage > 0 {
+                        (3.0 + n) / 3.0
+                    } else {
+                        3.0 / (3.0 - n)
+                    }
+                } else if stage > 0 {
+                    (4.0 + n) / 4.0
+                } else {
+                    4.0 / (4.0 - n)
+                };
+                (raw * mult).round() as i64
+            };
+
             egui::ScrollArea::horizontal().id_salt("base-stats-scroll").show(ui, |ui| {
                 egui::Grid::new("base-stats")
                     .striped(true)
@@ -1066,27 +1174,29 @@ fn show_battle_data(
                                 ""
                             };
                             ui.label(format!("{label}{bag_tag} · {}", unit_position(unit)));
-                            let mut any_live = false;
-                            let mut any_open = false;
+                            let mut any_base = false;
+                            let mut any_stage_applied = false;
                             for (key, _) in columns {
                                 let value = &unit["base"][key];
-                                if value.is_number() {
-                                    ui.monospace(number(value));
-                                    match unit["baseSources"][key].as_str() {
-                                        Some("实时值") => any_live = true,
-                                        Some("开场基准") => any_open = true,
-                                        _ => any_open = true,
+                                if let Some(raw) = value.as_f64() {
+                                    any_base = true;
+                                    let stage = unit["attrLevels"][key].as_i64().unwrap_or(0);
+                                    if apply_stage && stage != 0 {
+                                        any_stage_applied = true;
+                                        let adj = apply_stage_mul(key, raw, stage);
+                                        let sign = if stage > 0 { "+" } else { "" };
+                                        ui.monospace(format!("{adj} ({sign}{stage})"));
+                                    } else {
+                                        ui.monospace(number(value));
                                     }
                                 } else {
                                     ui.weak("暂无数据");
                                 }
                             }
-                            let src_badge = if any_live {
-                                "实时值"
-                            } else if any_open {
-                                "开场基准"
-                            } else {
-                                "暂无数据"
+                            let src_badge = match (any_base, any_stage_applied) {
+                                (true, true) => "基础值+属性修正",
+                                (true, false) => "开场基准",
+                                (false, _) => "暂无数据",
                             };
                             ui.weak(src_badge);
                             ui.end_row();

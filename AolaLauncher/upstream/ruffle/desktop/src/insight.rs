@@ -174,6 +174,8 @@ pub fn snapshot(groups: &Value) -> Result<Value, String> {
                 return Err(format!("分组 {group_index} 位置 {slot} 的单位格式错误"));
             }
             let base = &pet["maxBaseAbility"];
+            let curr = &pet["currAbility"];
+            let attr_levels = &pet["attrLevels"];
             let instance_id = pet
                 .get("instanceId")
                 .or_else(|| pet.get("uid"))
@@ -223,6 +225,20 @@ pub fn snapshot(groups: &Value) -> Result<Value, String> {
                     "defence": base["defence"],
                     "specialDefence": base["specialDefence"],
                     "speed": base["speed"]
+                },
+                "curr": {
+                    "attack": curr["attack"],
+                    "specialAttack": curr["specialAttack"],
+                    "defence": curr["defence"],
+                    "specialDefence": curr["specialDefence"],
+                    "speed": curr["speed"]
+                },
+                "attrLevels": {
+                    "attack": attr_levels["attack"],
+                    "specialAttack": attr_levels["specialAttack"],
+                    "defence": attr_levels["defence"],
+                    "specialDefence": attr_levels["specialDefence"],
+                    "speed": attr_levels["speed"]
                 }
             }));
         }

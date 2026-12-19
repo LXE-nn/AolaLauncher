@@ -871,8 +871,10 @@ impl ApplicationHandler<RuffleEvent> for App {
                     if player.volume() > 0.0 {
                         self.previous_volume = player.volume();
                         player.set_volume(0.0);
+                        crate::aola_window::set_muted(true);
                     } else {
                         player.set_volume(self.previous_volume);
+                        crate::aola_window::set_muted(false);
                     }
                 }
                 main_window.gui.window().request_redraw();
@@ -1103,6 +1105,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 }
             }
             ruffle_render_wgpu::aola_sr::set_in_battle(ruffle_core::aola_telemetry::is_in_battle());
+            crate::aola_bgm::tick(&main_window.player, self.previous_volume);
 crate::aola_memory_governor::tick(&main_window.player);
             main_window.about_to_wait(self.gilrs.as_mut());
 
@@ -1118,6 +1121,7 @@ crate::aola_memory_governor::tick(&main_window.player);
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        crate::aola_bgm::shutdown();
         // `MainWindow` needs a tokio context to properly drop.
         {
             enter_runtime!(self);

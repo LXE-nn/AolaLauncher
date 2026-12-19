@@ -8,7 +8,7 @@ window.addEventListener('DOMContentLoaded',()=>{
  document.querySelector('header').append(btn);
  const reset=()=>{btn.disabled=false;btn.textContent='应用到 #'+id};
  chrome.webview.addEventListener('message',e=>{
- reset();const ok=e.data.startsWith('OK ');
+ if(e.data.startsWith('3D_'))return;reset();const ok=e.data.startsWith('OK ');
  message(e.data.slice(ok?3:4),ok?'改模已生效':'未能应用');
  });
  btn.onclick=run(async()=>{

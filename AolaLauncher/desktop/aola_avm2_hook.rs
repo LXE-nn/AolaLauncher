@@ -797,6 +797,29 @@ fn extract_pet_json<'gc>(
         }
     }
 
+    // Live attribute stage levels (`PetBriefInfo.attributeLevelArr`, 8 ints:
+    // [0]=attack, [1]=defence, [2]=specialAttack, [3]=specialDefence, [4]=speed,
+    // [5]=hit, [6]=dodge, [7]=crit). Read via the public getter first.
+    let mut attr_levels = Map::new();
+    let attr_arr_obj = get_prop(pet, "attributeLevelArr", activation)
+        .or_else(|| visual_slot(pet, b"_attributeLevelArr"))
+        .and_then(|v| v.as_object());
+    if let Some(arr) = attr_arr_obj
+        && let Some(st) = arr.as_array_storage()
+    {
+        for (idx, key) in [
+            (0usize, "attack"),
+            (1usize, "defence"),
+            (2usize, "specialAttack"),
+            (3usize, "specialDefence"),
+            (4usize, "speed"),
+        ] {
+            if let Some(v) = st.get(idx).and_then(val_to_i64) {
+                attr_levels.insert(key.to_string(), JsonValue::from(v));
+            }
+        }
+    }
+
     json!({
         "instanceId": pet_id,
         "raceId": race_id,
@@ -807,6 +830,7 @@ fn extract_pet_json<'gc>(
         "gqSoul": gq_soul,
         "skills": skills_out,
         "maxBaseAbility": JsonValue::Object(base),
+        "attrLevels": JsonValue::Object(attr_levels),
     })
 }
 
@@ -1533,6 +1557,43 @@ pub(crate) fn tick_frame<'gc>(context: &mut UpdateContext<'gc>) {
                 FunctionArgs::from_slice(&args),
                 &mut activation,
             );
+        }
+    }
+
+    // 1b. Custom script timed action dispatch (`Send` / `Scene` / `Panel` / `ClearLoading`)
+    while let Some(action) = aola_packet_tap::take_due_script_action() {
+        match action.kind {
+            aola_packet_tap::ScriptActionKind::Send { id, cmd, param } => {
+                if let Some(ssc) = context.avm2.aola_socket_server {
+                    let mut activation = Activation::from_nothing(context);
+                    let cmd_str = AvmString::new_utf8(activation.gc(), &cmd);
+                    let param_val = json_to_avm2(&param, &mut activation);
+                    let args = [Value::Integer(id), Value::String(cmd_str), param_val];
+                    let mn = Multiname::new(
+                        activation.avm2().find_public_namespace(),
+                        AvmString::new_utf8(activation.gc(), "sendXtMessage"),
+                    );
+                    let _ = Value::from(ssc).call_property(
+                        &mn,
+                        FunctionArgs::from_slice(&args),
+                        &mut activation,
+                    );
+                }
+            }
+            aola_packet_tap::ScriptActionKind::Scene(scene_key) => {
+                aola_packet_tap::queue_scene_teleport(scene_key);
+            }
+            aola_packet_tap::ScriptActionKind::Panel {
+                file,
+                cls,
+                show_panel_data,
+            } => {
+                let _ = aola_packet_tap::queue_open_activity(file, cls, show_panel_data);
+            }
+            aola_packet_tap::ScriptActionKind::ClearLoading => {
+                aola_packet_tap::request_clear_loading();
+            }
+            aola_packet_tap::ScriptActionKind::StatusNote(_) => {}
         }
     }
 

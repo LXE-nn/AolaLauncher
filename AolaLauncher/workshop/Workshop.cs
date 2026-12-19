@@ -37,9 +37,14 @@ sealed class Workshop : Form {
             core.Settings.IsStatusBarEnabled=false;
             core.NavigationStarting+=(s,e)=>{e.Cancel=e.Uri!=Origin;};
             core.NewWindowRequested+=(s,e)=>{e.Handled=true;};
-            core.AddWebResourceRequestedFilter(Origin,CoreWebView2WebResourceContext.Document);
+            core.AddWebResourceRequestedFilter("https://workshop.invalid/*",CoreWebView2WebResourceContext.All);
             core.WebResourceRequested+=(s,e)=>{
-                if(e.Request.Uri==Origin)e.Response=env.CreateWebResourceResponse(Resource("studio.html"),200,"OK","Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store");
+                if(e.Request.Uri=="https://workshop.invalid/ort.wasm.min.js")e.Response=env.CreateWebResourceResponse(Resource("ort.wasm.min.js"),200,"OK","Content-Type: application/javascript\r\nCache-Control: no-store");
+                else if(e.Request.Uri=="https://workshop.invalid/ort-wasm-simd.wasm")e.Response=env.CreateWebResourceResponse(Resource("ort-wasm-simd.wasm"),200,"OK","Content-Type: application/wasm\r\nCache-Control: no-store");
+                else if(e.Request.Uri=="https://workshop.invalid/u2netp.onnx")e.Response=env.CreateWebResourceResponse(Resource("u2netp.onnx"),200,"OK","Content-Type: application/octet-stream\r\nCache-Control: no-store");
+                else if(e.Request.Uri=="https://workshop.invalid/ort-license.txt")e.Response=env.CreateWebResourceResponse(Resource("ort-license.txt"),200,"OK","Content-Type: text/plain\r\nCache-Control: no-store");
+                else if(e.Request.Uri=="https://workshop.invalid/u2net-license.txt")e.Response=env.CreateWebResourceResponse(Resource("u2net-license.txt"),200,"OK","Content-Type: text/plain\r\nCache-Control: no-store");
+                else if(e.Request.Uri==Origin)e.Response=env.CreateWebResourceResponse(Resource("studio.html"),200,"OK","Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store");
             };
             core.WebMessageReceived+=Receive;
             using(var reader=new StreamReader(Resource("bridge.js"))){
@@ -90,17 +95,101 @@ sealed class Workshop : Form {
         if(reply==null)throw new IOException("游戏连接已断开，请导出资源包。");
         return reply;
     }
+    volatile bool rendering;
+    volatile bool cancelRender;
+    string blenderExe=@"D:\Blender\blender.exe";
+    string PickModel(){
+        using(var box=new OpenFileDialog()){
+            box.Title="选择可信的本地模型或工程";
+            box.Filter="Blender / MMD / 3D|*.pmd;*.blend;*.glb;*.fbx";
+            return box.ShowDialog(this)==DialogResult.OK?box.FileName:null;
+        }
+    }
+    string RenderFrames(string path,int frames,int size,int angle){
+        string job=Path.Combine(Path.GetTempPath(),"XingqiBlender-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(job);
+        try{
+            string script=Path.Combine(job,"render.py");
+            using(var input=Resource("render.py"))
+            using(var output=File.Create(script))input.CopyTo(output);
+            var log=new StringBuilder();
+            using(var proc=new System.Diagnostics.Process()){
+                var start=proc.StartInfo;
+                start.FileName=blenderExe;start.WorkingDirectory=job;
+                start.UseShellExecute=false;start.CreateNoWindow=true;
+                start.EnvironmentVariables["PYTHONUTF8"]="1";
+                start.RedirectStandardOutput=start.RedirectStandardError=true;
+                start.StandardOutputEncoding=start.StandardErrorEncoding=Encoding.UTF8;
+                start.Arguments="-b --factory-startup --disable-autoexec -t 6 --python-exit-code 1 -P \""+script+"\" -- \""+path+"\" \""+job+"\" "+frames+" "+size+" "+angle;
+                System.Diagnostics.DataReceivedEventHandler capture=(sender,e)=>{
+                    if(e.Data==null)return;
+                    lock(log){if(log.Length>4096)log.Clear();log.AppendLine(e.Data);}
+                };
+                proc.OutputDataReceived+=capture;proc.ErrorDataReceived+=capture;
+                proc.Start();proc.BeginOutputReadLine();proc.BeginErrorReadLine();
+                var timer=System.Diagnostics.Stopwatch.StartNew();
+                while(!proc.WaitForExit(250)){
+                    if(cancelRender||timer.Elapsed.TotalMinutes>15){
+                        if(!proc.HasExited)proc.Kill();
+                        proc.WaitForExit();
+                        if(cancelRender)return "3D_CANCEL";
+                        throw new TimeoutException("渲染超时，请减少面数或采样帧数。");
+                    }
+                }
+                proc.WaitForExit();
+                if(proc.ExitCode!=0||!log.ToString().Contains("WORKSHOP_OK"))
+                    throw new InvalidDataException("Blender 未完成渲染。\n"+log.ToString());
+            }
+            using(var data=new MemoryStream()){
+                using(var zip=new ZipArchive(data,ZipArchiveMode.Create,true)){
+                    long limit=64L*1024*1024;
+                    foreach(var file in Directory.GetFiles(job,"*.png")){
+                        if((limit-=new FileInfo(file).Length)<0)throw new InvalidDataException("序列超过 64 MiB，请降低分辨率或帧数。");
+                        var entry=zip.CreateEntry(Path.GetFileName(file),CompressionLevel.NoCompression);
+                        using(var input=File.OpenRead(file))
+                        using(var output=entry.Open())input.CopyTo(output);
+                    }
+                }
+                return "3D_OK "+Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.GetFileNameWithoutExtension(path)))+" "+Convert.ToBase64String(data.ToArray());
+            }
+        }finally{
+            try{foreach(var file in Directory.GetFiles(job))File.Delete(file);Directory.Delete(job);}catch(IOException){}catch(UnauthorizedAccessException){}
+        }
+    }
+    async Task<string> ImportModel(string text){
+        var parts=text.Split(' ');int frames,size,angle;
+        if(parts.Length!=4||!int.TryParse(parts[1],out frames)||!int.TryParse(parts[2],out size)||!int.TryParse(parts[3],out angle)
+            ||frames<1||frames>48||size<256||size>1024||Math.Abs(angle)>45)throw new InvalidDataException("渲染参数无效");
+        var model=PickModel();if(model==null)return "3D_CANCEL";
+        if(!File.Exists(blenderExe)){
+            using(var box=new OpenFileDialog()){
+                box.Title="选择已安装的 Blender";box.Filter="Blender|blender.exe";
+                if(box.ShowDialog(this)!=DialogResult.OK)return "3D_CANCEL";
+                if(!Path.GetFileName(box.FileName).Equals("blender.exe",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("请选择 blender.exe");
+                blenderExe=box.FileName;
+            }
+        }
+        rendering=true;
+        try{return await Task.Run(()=>RenderFrames(model,frames,size,angle));}
+        finally{rendering=false;}
+    }
     async void Receive(object sender, CoreWebView2WebMessageReceivedEventArgs args){
-        if(busy||target==0||args.Source!=Origin)return;
-        busy=true;
+        if(args.Source!=Origin)return;
+        string text;
+        try{text=args.TryGetWebMessageAsString();}catch{return;}
+        if(text=="3D_STOP"){if(rendering)cancelRender=true;return;}
+        bool import=text.StartsWith("3D_START ",StringComparison.Ordinal);
+        if(busy||(!import&&target==0))return;
+        busy=true;cancelRender=false;
         string reply;
         try{
-            var text=args.TryGetWebMessageAsString();
-            reply=await Task.Run(()=>Send(text));
-        }catch(Exception ex){reply="ERR "+ex.Message;}
+            if(import)reply=await ImportModel(text);
+            else reply=await Task.Run(()=>Send(text));
+        }catch(Exception ex){reply=(import?"3D_ERROR ":"ERR ")+ex.Message;}
         busy=false;
         if(!IsDisposed && web.CoreWebView2!=null)web.CoreWebView2.PostWebMessageAsString(reply);
     }
+
     [STAThread] static void Main(string[] args){
         if(args.Length==2 && args[0]=="--cutin"){Cutin.Run(args[1]);return;}
         uint id=0;

@@ -57,6 +57,7 @@ thread_local! {
     static SUPER_RES_MODE: Cell<u8> = const { Cell::new(1) };
     static TARGET_FPS: Cell<u16> = const { Cell::new(0) };
     static SPEED_PERCENT: Cell<u16> = const { Cell::new(100) };
+    static MUTED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn prefs_file() -> Option<std::path::PathBuf> {
@@ -124,6 +125,11 @@ pub fn init_prefs() {
                     ruffle_render_wgpu::aola_sr::set_enabled(v != 0);
                 }
             }
+            "muted" => {
+                if let Ok(v) = val.parse::<u8>() {
+                    MUTED.set(v != 0);
+                }
+            }
             _ => {}
         }
     }
@@ -136,8 +142,9 @@ fn save_prefs() {
     let h5_hd = if ruffle_core::aola_h5_pet::is_enabled() { 1 } else { 0 };
     let h5_act = if ruffle_core::aola_h5_pet::is_act_icon_enabled() { 1 } else { 0 };
     let ai_sr = if ruffle_render_wgpu::aola_sr::is_enabled() { 1 } else { 0 };
+    let muted = if MUTED.get() { 1 } else { 0 };
     let body = format!(
-        "fps={}\nspeed={}\nsuper_res={}\nrender_scale={}\nh5_pet_hd={}\nh5_act_icon={}\nai_sr={}\n",
+        "fps={}\nspeed={}\nsuper_res={}\nrender_scale={}\nh5_pet_hd={}\nh5_act_icon={}\nai_sr={}\nmuted={}\n",
         TARGET_FPS.get(),
         SPEED_PERCENT.get(),
         SUPER_RES_MODE.get(),
@@ -145,6 +152,7 @@ fn save_prefs() {
         h5_hd,
         h5_act,
         ai_sr,
+        muted,
     );
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -169,6 +177,17 @@ pub fn set_h5_act_icon(enabled: bool) {
 pub fn set_ai_sr(enabled: bool) {
     init_prefs();
     ruffle_render_wgpu::aola_sr::set_enabled(enabled);
+    save_prefs();
+}
+
+pub fn is_muted() -> bool {
+    init_prefs();
+    MUTED.get()
+}
+
+pub fn set_muted(muted: bool) {
+    init_prefs();
+    MUTED.set(muted);
     save_prefs();
 }
 
