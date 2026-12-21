@@ -1073,6 +1073,12 @@ pub fn render_base<'gc>(
 
     if options.apply_transform {
         let transform = this.base().transform(options.apply_matrix);
+        let transform = crate::aola_motion_interp::resolve_render_transform(
+            this,
+            options.apply_matrix,
+            context,
+            transform,
+        );
         context.transform_stack.push(&transform);
     }
 

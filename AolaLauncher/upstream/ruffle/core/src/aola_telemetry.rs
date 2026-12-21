@@ -60,6 +60,7 @@ static TRANSITION_TRIM_HINT: std::sync::atomic::AtomicBool =
 #[inline]
 pub fn mark_transition_trim_hint() {
     TRANSITION_TRIM_HINT.store(true, Ordering::Relaxed);
+    crate::aola_motion_interp::mark_scene_cut();
 }
 
 #[inline]

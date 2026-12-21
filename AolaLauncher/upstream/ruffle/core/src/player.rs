@@ -396,6 +396,9 @@ pub struct Player {
     /// The instant at which the SWF was launched.
     start_time: Instant,
 
+    /// Monotonic local game clock in milliseconds (scaled by game speed multiplier).
+    virtual_time_ms: f64,
+
     /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
     /// is raised. This defaults to 15 seconds but can be changed.
     max_execution_duration: Duration,
@@ -844,6 +847,8 @@ impl Player {
             return;
         }
 
+        self.virtual_time_ms += dt.as_millis().max(0.0);
+        crate::aola_motion_interp::set_virtual_time_ms(self.virtual_time_ms);
         self.frame_accumulator += dt;
         let frame_duration = self.frame_duration();
 
@@ -865,7 +870,9 @@ impl Player {
         {
             let timer = Instant::now();
             self.run_frame();
-            let elapsed = timer.elapsed().as_millis() as f64;
+            let elapsed_us = timer.elapsed().as_micros() as u64;
+            let elapsed = elapsed_us as f64 / 1000.0;
+            crate::aola_motion_interp::on_logic_frame(self.frame_rate, elapsed_us);
 
             self.add_frame_timing(elapsed);
 
@@ -2362,7 +2369,9 @@ impl Player {
 
     pub fn render(&mut self) {
         let t_render = std::time::Instant::now();
+        crate::aola_motion_interp::begin_render_frame();
         self.render_impl::<true>();
+        crate::aola_motion_interp::end_render_frame();
         let render_us = t_render.elapsed().as_micros() as u64;
         let (tick_us, preload_us, avm2_us, post_cb_us) =
             AOLA_LAST_TICK_US.with(|c| c.replace((0, 0, 0, 0)));
@@ -2547,6 +2556,31 @@ impl Player {
 
     // The frame rate of the current movie in FPS.
     pub fn frame_rate(&self) -> f64 {
+        self.frame_rate
+    }
+
+    /// Current interpolation alpha `[0.0, 1.0]` between the previous and current logic frames.
+    pub fn interpolation_alpha(&self) -> f64 {
+        self.interpolation_alpha_with_extra_ms(0.0)
+    }
+
+    /// Interpolation alpha `[0.0, 1.0]` sampled at exact present time (`extra_ms` since last tick).
+    pub fn interpolation_alpha_with_extra_ms(&self, extra_ms: f64) -> f64 {
+        let dur = self.frame_duration().as_millis();
+        if dur > 0.0 && dur.is_finite() {
+            ((self.frame_accumulator.as_millis() + extra_ms.max(0.0)) / dur).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Monotonic local game clock in milliseconds.
+    pub fn virtual_time_ms(&self) -> f64 {
+        self.virtual_time_ms
+    }
+
+    /// Native SWF logic frame rate (Hz).
+    pub fn logic_frame_rate(&self) -> f64 {
         self.frame_rate
     }
 
@@ -2752,6 +2786,7 @@ impl Player {
                 avm2,
                 external_interface,
                 start_time: this.start_time,
+                virtual_time_ms: this.virtual_time_ms,
                 update_start: Instant::now(),
                 max_execution_duration: this.max_execution_duration,
                 focus_tracker: stage.focus_tracker(),
@@ -3513,6 +3548,7 @@ impl PlayerBuilder {
                 frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
                 start_time: Instant::now(),
+                virtual_time_ms: 0.0,
                 time_offset: 0,
                 time_til_next_timer: None,
                 max_execution_duration: self.max_execution_duration,

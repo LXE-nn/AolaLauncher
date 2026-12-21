@@ -20,14 +20,34 @@ pub const RESOLUTION_PRESETS: [(u16, u32, u32, &str); 7] = [
     (300, 2880, 1680, "2880×1680 (3x)"),
 ];
 
-/// Frame rate presets (`0` = native SWF frame rate).
-pub const FPS_PRESETS: [(u16, &str); 6] = [
-    (0, "原生帧率"),
+/// Special sentinel value for following the current monitor's refresh rate.
+pub const FOLLOW_MONITOR_FPS: u16 = 999;
+
+/// Display render frame rate presets (`0` = native SWF render cadence, `999` = follow monitor).
+/// NOTE: Display render FPS is strictly decoupled from Flash SWF logic FPS.
+pub const FPS_PRESETS: [(u16, &str); 7] = [
+    (0, "原生模式"),
     (30, "30 FPS"),
     (60, "60 FPS"),
     (90, "90 FPS"),
     (120, "120 FPS"),
     (144, "144 FPS"),
+    (FOLLOW_MONITOR_FPS, "跟随显示器"),
+];
+
+/// Background render FPS cap presets (`0` = follow foreground).
+pub const BG_FPS_PRESETS: [(u16, &str); 4] = [
+    (10, "10 FPS"),
+    (15, "15 FPS"),
+    (30, "30 FPS"),
+    (0, "跟随前台"),
+];
+
+/// Motion interpolation presets.
+pub const INTERP_PRESETS: [(u8, &str); 3] = [
+    (0, "关闭"),
+    (1, "标准"),
+    (2, "增强"),
 ];
 
 /// Game speed multiplier presets in percent (`100` = 1.0x).
@@ -58,6 +78,12 @@ thread_local! {
     static TARGET_FPS: Cell<u16> = const { Cell::new(0) };
     static SPEED_PERCENT: Cell<u16> = const { Cell::new(100) };
     static MUTED: Cell<bool> = const { Cell::new(false) };
+    static MOTION_INTERP: Cell<u8> = const { Cell::new(1) };
+    static SPINE_HIGH_FPS: Cell<bool> = const { Cell::new(true) };
+    static VSYNC_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static BG_FPS_CAP: Cell<u16> = const { Cell::new(0) };
+    static PERF_OVERLAY: Cell<bool> = const { Cell::new(false) };
+    static LAST_EFFECTIVE_RENDER_FPS: Cell<u16> = const { Cell::new(0) };
 }
 
 fn prefs_file() -> Option<std::path::PathBuf> {
@@ -130,9 +156,45 @@ pub fn init_prefs() {
                     MUTED.set(v != 0);
                 }
             }
+            "motion_interp" => {
+                if let Ok(v) = val.parse::<u8>() && v <= 2 {
+                    MOTION_INTERP.set(v);
+                }
+            }
+            "spine_high_fps" => {
+                if let Ok(v) = val.parse::<u8>() {
+                    SPINE_HIGH_FPS.set(v != 0);
+                }
+            }
+            "vsync" => {
+                if let Ok(v) = val.parse::<u8>() {
+                    VSYNC_ENABLED.set(v != 0);
+                }
+            }
+            "bg_fps" => {
+                if let Ok(v) = val.parse::<u16>()
+                    && BG_FPS_PRESETS.iter().any(|(p, _)| *p == v)
+                {
+                    BG_FPS_CAP.set(v);
+                }
+            }
+            "perf_overlay" => {
+                if let Ok(v) = val.parse::<u8>() {
+                    PERF_OVERLAY.set(v != 0);
+                }
+            }
             _ => {}
         }
     }
+    sync_core_motion_settings();
+}
+
+fn sync_core_motion_settings() {
+    ruffle_core::aola_motion_interp::set_interp_mode(MOTION_INTERP.get());
+    ruffle_core::aola_motion_interp::set_spine_high_fps(SPINE_HIGH_FPS.get());
+    ruffle_core::aola_motion_interp::set_speed_multiplier(
+        f64::from(SPEED_PERCENT.get().max(25)) / 100.0,
+    );
 }
 
 fn save_prefs() {
@@ -143,8 +205,11 @@ fn save_prefs() {
     let h5_act = if ruffle_core::aola_h5_pet::is_act_icon_enabled() { 1 } else { 0 };
     let ai_sr = if ruffle_render_wgpu::aola_sr::is_enabled() { 1 } else { 0 };
     let muted = if MUTED.get() { 1 } else { 0 };
+    let spine_hf = if SPINE_HIGH_FPS.get() { 1 } else { 0 };
+    let vsync = if VSYNC_ENABLED.get() { 1 } else { 0 };
+    let perf_ov = if PERF_OVERLAY.get() { 1 } else { 0 };
     let body = format!(
-        "fps={}\nspeed={}\nsuper_res={}\nrender_scale={}\nh5_pet_hd={}\nh5_act_icon={}\nai_sr={}\nmuted={}\n",
+        "fps={}\nspeed={}\nsuper_res={}\nrender_scale={}\nh5_pet_hd={}\nh5_act_icon={}\nai_sr={}\nmuted={}\nmotion_interp={}\nspine_high_fps={}\nvsync={}\nbg_fps={}\nperf_overlay={}\n",
         TARGET_FPS.get(),
         SPEED_PERCENT.get(),
         SUPER_RES_MODE.get(),
@@ -153,6 +218,11 @@ fn save_prefs() {
         h5_act,
         ai_sr,
         muted,
+        MOTION_INTERP.get(),
+        spine_hf,
+        vsync,
+        BG_FPS_CAP.get(),
+        perf_ov,
     );
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -256,8 +326,108 @@ pub fn set_speed_percent(pct: u16) {
     init_prefs();
     if SPEED_PRESETS.iter().any(|(v, _)| *v == pct) {
         SPEED_PERCENT.set(pct);
+        sync_core_motion_settings();
         save_prefs();
     }
+}
+
+pub fn motion_interp_mode() -> u8 {
+    init_prefs();
+    MOTION_INTERP.get()
+}
+
+pub fn set_motion_interp_mode(mode: u8) {
+    init_prefs();
+    let clamped = mode.min(2);
+    MOTION_INTERP.set(clamped);
+    sync_core_motion_settings();
+    save_prefs();
+}
+
+pub fn spine_high_fps() -> bool {
+    init_prefs();
+    SPINE_HIGH_FPS.get()
+}
+
+pub fn set_spine_high_fps(enabled: bool) {
+    init_prefs();
+    SPINE_HIGH_FPS.set(enabled);
+    sync_core_motion_settings();
+    save_prefs();
+}
+
+pub fn vsync_enabled() -> bool {
+    init_prefs();
+    VSYNC_ENABLED.get()
+}
+
+pub fn set_vsync_enabled(enabled: bool) {
+    init_prefs();
+    VSYNC_ENABLED.set(enabled);
+    save_prefs();
+}
+
+pub fn bg_fps_cap() -> u16 {
+    init_prefs();
+    BG_FPS_CAP.get()
+}
+
+pub fn set_bg_fps_cap(fps: u16) {
+    init_prefs();
+    if BG_FPS_PRESETS.iter().any(|(v, _)| *v == fps) {
+        BG_FPS_CAP.set(fps);
+        save_prefs();
+    }
+}
+
+pub fn perf_overlay_enabled() -> bool {
+    init_prefs();
+    PERF_OVERLAY.get()
+}
+
+pub fn set_perf_overlay_enabled(enabled: bool) {
+    init_prefs();
+    PERF_OVERLAY.set(enabled);
+    save_prefs();
+}
+
+/// Resolves the active display render FPS target (`0` = native SWF render cadence).
+pub fn resolve_effective_render_fps(window: &Window, focused: bool, minimized: bool) -> u16 {
+    if minimized {
+        LAST_EFFECTIVE_RENDER_FPS.set(0);
+        return 0;
+    }
+    let monitor_hz = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+        .and_then(|m| m.refresh_rate_millihertz())
+        .map(|mhz| ((mhz + 500) / 1000).clamp(30, 240) as u16)
+        .unwrap_or(60);
+    let fg_setting = target_fps();
+    let mut fg_fps = if fg_setting == FOLLOW_MONITOR_FPS {
+        monitor_hz
+    } else {
+        fg_setting
+    };
+    // When VSync (Fifo) is enabled, targeting higher than monitor refresh causes
+    // swapchain backpressure stalls (25ms judder); clamp cleanly to monitor_hz.
+    if vsync_enabled() && fg_fps > monitor_hz {
+        fg_fps = monitor_hz;
+    }
+    let effective = if !focused {
+        let cap = bg_fps_cap();
+        if cap == 0 {
+            fg_fps
+        } else if fg_fps == 0 {
+            cap
+        } else {
+            fg_fps.min(cap)
+        }
+    } else {
+        fg_fps
+    };
+    LAST_EFFECTIVE_RENDER_FPS.set(effective);
+    effective
 }
 
 pub fn speed_multiplier() -> f64 {
@@ -322,10 +492,10 @@ pub fn show_fps_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
         return;
     }
     let current = target_fps();
-    let title = if current == 0 {
-        "帧率 原生".to_string()
-    } else {
-        format!("帧率 {current}")
+    let title = match current {
+        0 => "帧率 原生".to_string(),
+        FOLLOW_MONITOR_FPS => "帧率 跟随".to_string(),
+        v => format!("帧率 {v}"),
     };
     ui.menu_button(title, |ui| {
         for (fps, label) in FPS_PRESETS {
@@ -334,7 +504,212 @@ pub fn show_fps_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
                 ui.close();
             }
         }
+        ui.separator();
+        let cur_interp = motion_interp_mode();
+        let interp_label = INTERP_PRESETS
+            .iter()
+            .find(|(m, _)| *m == cur_interp)
+            .map_or("标准", |(_, l)| *l);
+        ui.menu_button(format!("运动插值：{interp_label}"), |ui| {
+            for (mode, label) in INTERP_PRESETS {
+                if ui.selectable_label(mode == cur_interp, label).clicked() {
+                    set_motion_interp_mode(mode);
+                    ui.close();
+                }
+            }
+        });
+        let mut spine_hf = spine_high_fps();
+        if ui
+            .checkbox(&mut spine_hf, "Spine 高帧率")
+            .on_hover_text("允许 Spine 骨骼按实际渲染帧率独立采样（不加速逻辑）")
+            .changed()
+        {
+            set_spine_high_fps(spine_hf);
+        }
+        let mut vsync = vsync_enabled();
+        if ui.checkbox(&mut vsync, "垂直同步").changed() {
+            set_vsync_enabled(vsync);
+            let _ = events.send_event(RuffleEvent::AolaVsync(vsync));
+        }
+        let cur_bg = bg_fps_cap();
+        let bg_label = BG_FPS_PRESETS
+            .iter()
+            .find(|(v, _)| *v == cur_bg)
+            .map_or("15 FPS", |(_, l)| *l);
+        ui.menu_button(format!("后台帧率限制：{bg_label}"), |ui| {
+            for (cap, label) in BG_FPS_PRESETS {
+                if ui.selectable_label(cap == cur_bg, label).clicked() {
+                    set_bg_fps_cap(cap);
+                    ui.close();
+                }
+            }
+        });
+        let mut perf_ov = perf_overlay_enabled();
+        if ui.checkbox(&mut perf_ov, "性能监视器").changed() {
+            set_perf_overlay_enabled(perf_ov);
+        }
     });
+}
+
+#[cfg(windows)]
+fn sample_process_cpu_percent() -> Option<f64> {
+    use std::cell::RefCell;
+    use std::time::Instant;
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    impl FileTime {
+        fn as_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessTimes(
+            process: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    thread_local! {
+        static STATE: RefCell<Option<(Instant, u64, f64)>> = const { RefCell::new(None) };
+    }
+    let mut c = FileTime::default();
+    let mut e = FileTime::default();
+    let mut k = FileTime::default();
+    let mut u = FileTime::default();
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+    if ok == 0 {
+        return None;
+    }
+    let total_100ns = k.as_u64().saturating_add(u.as_u64());
+    let now = Instant::now();
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(1.0)
+        .max(1.0);
+    STATE.with(|s| {
+        let mut guard = s.borrow_mut();
+        match *guard {
+            None => {
+                *guard = Some((now, total_100ns, 0.0));
+                Some(0.0)
+            }
+            Some((prev_t, prev_cpu, cached_pct)) => {
+                let dt = now.saturating_duration_since(prev_t).as_secs_f64();
+                if dt >= 0.5 {
+                    let delta_secs = total_100ns.saturating_sub(prev_cpu) as f64 * 1e-7;
+                    let pct = ((delta_secs / (dt * cpus)) * 100.0).clamp(0.0, 100.0);
+                    *guard = Some((now, total_100ns, pct));
+                    Some(pct)
+                } else {
+                    Some(cached_pct)
+                }
+            }
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn sample_process_cpu_percent() -> Option<f64> {
+    None
+}
+
+/// Renders a real-time measured performance monitor overlay in the top-right corner.
+pub fn show_perf_overlay(ctx: &egui::Context, window: &Window) {
+    if !enabled() || !perf_overlay_enabled() {
+        return;
+    }
+    let tel = ruffle_core::aola_telemetry::snapshot();
+    let mot = ruffle_core::aola_motion_interp::perf_snapshot();
+    let eff_fps = LAST_EFFECTIVE_RENDER_FPS.get();
+    let target_str = if eff_fps == 0 {
+        format!("原生 ({:.0} FPS)", mot.swf_logic_fps)
+    } else {
+        format!("{eff_fps} FPS")
+    };
+    let cpu_str = match sample_process_cpu_percent() {
+        Some(pct) => format!("{pct:.1}%"),
+        None => "暂不可用".to_string(),
+    };
+    let mem_str = if tel.private_bytes > 0 {
+        format!("{:.0} MB", tel.private_bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        "暂不可用".to_string()
+    };
+    let _ = window;
+    egui::Area::new(egui::Id::new("aola_perf_overlay"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 32.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(egui::Color32::from_rgba_unmultiplied(12, 18, 26, 205))
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(80, 140, 180, 120),
+                ))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                    ui.visuals_mut().override_text_color = Some(egui::Color32::from_rgb(234, 242, 248));
+                    egui::Grid::new("aola_perf_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 2.0])
+                        .show(ui, |ui| {
+                            ui.label("逻辑帧率");
+                            ui.label(format!(
+                                "{:.1} / {:.0} FPS",
+                                mot.measured_logic_fps, mot.swf_logic_fps
+                            ));
+                            ui.end_row();
+
+                            ui.label("目标渲染");
+                            ui.label(target_str);
+                            ui.end_row();
+
+                            ui.label("实际呈现");
+                            ui.label(format!("{:.1} FPS", tel.actual_fps));
+                            ui.end_row();
+
+                            ui.label("插值对象");
+                            ui.label(format!("{}", mot.active_interp_objects));
+                            ui.end_row();
+
+                            ui.label("逻辑耗时");
+                            ui.label(format!("{:.2} ms", mot.last_logic_us as f64 / 1000.0));
+                            ui.end_row();
+
+                            ui.label("渲染耗时");
+                            ui.label(format!("{:.2} ms", tel.last_render_us as f64 / 1000.0));
+                            ui.end_row();
+
+                            ui.label("帧间隔 P99");
+                            ui.label(format!("{:.2} ms", tel.p99_frame_ms));
+                            ui.end_row();
+
+                            ui.label("CPU 占用");
+                            ui.label(cpu_str);
+                            ui.end_row();
+
+                            ui.label("进程内存");
+                            ui.label(mem_str);
+                            ui.end_row();
+
+                            ui.label("插值缓存");
+                            ui.label(format!(
+                                "{} 项 ({:.1} KB)",
+                                mot.cache_entries,
+                                mot.cache_bytes as f64 / 1024.0
+                            ));
+                            ui.end_row();
+                        });
+                });
+        });
 }
 
 pub fn show_super_res_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {

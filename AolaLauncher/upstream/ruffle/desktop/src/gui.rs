@@ -223,9 +223,9 @@ impl RuffleGui {
         } else {
             player.set_volume(self.dialogs.volume_controls.get_volume());
         }
-        let fps = crate::aola_window::target_fps();
-        if fps > 0 {
-            player.set_frame_rate_override(Some(f64::from(fps)));
-        }
+        // Keep Flash logic strictly at SWF native frame rate; display FPS is handled by the
+        // decoupled render scheduler + motion interpolation in app.rs.
+        player.set_frame_rate_override(None);
+        crate::aola_window::init_prefs();
     }
 }

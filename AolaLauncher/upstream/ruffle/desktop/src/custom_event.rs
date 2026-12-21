@@ -47,6 +47,7 @@ pub enum RuffleEvent {
     AolaFrameRate(u16),
     AolaSpeed(u16),
     AolaSuperRes(u8),
+    AolaVsync(bool),
     AolaReload,
 
     /// The user selected an item in the right-click context menu.

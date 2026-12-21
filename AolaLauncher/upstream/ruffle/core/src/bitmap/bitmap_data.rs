@@ -378,6 +378,11 @@ impl<'gc> BitmapData<'gc> {
     pub fn ptr_eq(&self, other: BitmapData<'gc>) -> bool {
         self.0.ptr_eq(other.0)
     }
+
+    #[inline]
+    pub fn content_signature(&self) -> u64 {
+        self.0.content_signature()
+    }
 }
 
 static BMD_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -560,6 +565,10 @@ pub struct BitmapRawData<'gc> {
     #[collect(require_static)]
     dirty_state: DirtyState,
 
+    /// Monotonic revision counter incremented on in-place pixel mutations (copyPixels/draw/etc.).
+    /// Used by motion interpolation to distinguish sprite-sheet frame swaps from spatial movement.
+    aola_rev: u64,
+
     /// Optional HiDPI offscreen texture (e.g. 240x240 4x render of a 60x60 battle avatar)
     /// rendered at `1.0 / scale` so AS3 sees original logical dimensions while GPU displays HD.
     #[collect(require_static)]
@@ -652,6 +661,7 @@ mod wrapper {
                     avm2_object: None,
                     display_objects: vec![],
                     dirty_state: DirtyState::Clean,
+                    aola_rev: 0,
                     hd_override: None,
                     #[cfg(feature = "egui")]
                     egui_texture: Default::default(),
@@ -677,6 +687,7 @@ mod wrapper {
                 display_objects: vec![],
                 // We have no GPU texture, so there's no need to mark as dirty
                 dirty_state: DirtyState::Clean,
+                aola_rev: 0,
                 hd_override: None,
                 #[cfg(feature = "egui")]
                 egui_texture: Default::default(),
@@ -899,6 +910,16 @@ mod wrapper {
         pub fn ptr_eq(&self, other: BitmapRawDataWrapper<'gc>) -> bool {
             Gc::ptr_eq(self.0, other.0)
         }
+
+        #[inline]
+        pub fn content_signature(&self) -> u64 {
+            let ptr = Gc::as_ptr(self.0) as u64;
+            let b = self.0.borrow();
+            let dims = ((b.width as u64) << 32) | (b.height as u64);
+            ptr.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ dims.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ b.aola_rev.wrapping_mul(0x94D0_49BB_1331_11EB)
+        }
     }
 }
 
@@ -932,6 +953,7 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             display_objects: vec![],
             dirty_state: DirtyState::Clean,
+            aola_rev: 0,
             hd_override: None,
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
@@ -953,6 +975,7 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             disposed: false,
             dirty_state: DirtyState::Clean,
+            aola_rev: 0,
             hd_override: None,
             display_objects: vec![],
             #[cfg(feature = "egui")]
@@ -975,6 +998,7 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             disposed: false,
             dirty_state: DirtyState::Clean,
+            aola_rev: 0,
             hd_override: None,
             display_objects: vec![],
             #[cfg(feature = "egui")]
@@ -1048,6 +1072,7 @@ impl<'gc> BitmapRawData<'gc> {
             image.set_gpu_authoritative(true);
         }
         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
+        self.aola_rev = self.aola_rev.wrapping_add(1);
         self.inform_display_objects(gc_context);
     }
 
@@ -1055,6 +1080,7 @@ impl<'gc> BitmapRawData<'gc> {
         debug_assert!(region.x_max <= self.width);
         debug_assert!(region.y_max <= self.height);
         self.hd_override = None;
+        self.aola_rev = self.aola_rev.wrapping_add(1);
 
         #[cfg(feature = "egui")]
         self.egui_texture.borrow_mut().take();

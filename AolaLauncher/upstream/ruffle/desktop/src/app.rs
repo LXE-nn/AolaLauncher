@@ -27,6 +27,7 @@ struct MainWindow {
     gui: GuiController,
     player: PlayerController,
     minimized: bool,
+    focused: bool,
     /// Set from `WindowEvent::Occluded`, which winit only reports on macOS and X11
     /// (and on X11 only without a compositor). Always false elsewhere.
     occluded: bool,
@@ -49,6 +50,9 @@ struct MainWindow {
     loaded: LoadingState,
     time: Instant,
     next_frame_time: Option<Instant>,
+    next_render_time: Instant,
+    redraw_pending: bool,
+    movie_render_due: bool,
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
 }
 
@@ -79,11 +83,58 @@ impl MainWindow {
             return;
         }
         if matches!(event, WindowEvent::RedrawRequested) {
+            self.redraw_pending = false;
             // Don't render when nobody can see the result: while minimized, the
             // surface also keeps the size it had before, as `GuiController::resize`
             // refuses to reconfigure it to a zero size.
             if !self.minimized && !self.occluded {
-                self.gui.render(self.player.get());
+                let effective_fps = crate::aola_window::resolve_effective_render_fps(
+                    self.gui.window(),
+                    self.focused,
+                    false,
+                );
+                let mut player_guard = self.player.get();
+                // Atomically advance logic up to the exact present instant before sampling
+                // interpolation alpha so extra_ms can NEVER overshoot across a logic boundary.
+                if matches!(self.loaded, LoadingState::Loaded)
+                    && let Some(player) = player_guard.as_deref_mut()
+                {
+                    let now_present = Instant::now();
+                    let dt = FloatDuration::from_std(now_present.duration_since(self.time));
+                    if dt.as_millis() > 0.0 {
+                        self.time = now_present;
+                        let speed = crate::aola_window::speed_multiplier();
+                        ruffle_core::aola_motion_interp::set_speed_multiplier(speed);
+                        let scaled_dt = FloatDuration::from_millis(dt.as_millis() * speed);
+                        player.tick(scaled_dt);
+                    }
+                }
+                let should_render_movie = std::mem::take(&mut self.movie_render_due)
+                    || player_guard.as_ref().is_some_and(|p| p.needs_render());
+                if should_render_movie && let Some(player) = player_guard.as_deref_mut() {
+                    ruffle_core::aola_motion_interp::set_render_virtual_time_ms(
+                        player.virtual_time_ms(),
+                    );
+                    let alpha = if effective_fps == 0
+                        || crate::aola_window::motion_interp_mode() == 0
+                        || f64::from(effective_fps) <= player.logic_frame_rate() + 1.0
+                    {
+                        1.0
+                    } else {
+                        player.interpolation_alpha()
+                    };
+                    ruffle_core::aola_motion_interp::set_render_alpha(alpha);
+                    let t0 = Instant::now();
+                    player.render();
+                    ruffle_core::aola_telemetry::record_render_us(t0.elapsed().as_micros() as u64);
+                }
+                self.gui.render(player_guard);
+                if effective_fps > 0 {
+                    let render_interval =
+                        std::time::Duration::from_secs_f64(1.0 / f64::from(effective_fps));
+                    let done = Instant::now();
+                    self.next_render_time = (self.next_render_time + render_interval).max(done);
+                }
             }
 
             // Important that we return here, or we'll get a feedback loop with egui
@@ -189,9 +240,12 @@ impl MainWindow {
                 }
             }
             WindowEvent::Focused(true) => {
+                self.focused = true;
+                self.next_render_time = Instant::now();
                 self.handle_player_event(PlayerEvent::FocusGained);
             }
             WindowEvent::Focused(false) => {
+                self.focused = false;
                 // On Windows 10/11, Microsoft Pinyin candidate window updates can briefly
                 // trigger Focused(false). Do not reset Flash focus while IME is composing,
                 // otherwise EditText::ensure_ime_committed() commits every intermediate preedit
@@ -514,17 +568,18 @@ impl MainWindow {
             }
         }
 
-        // Core loop
-        // [NA] This used to be called `MainEventsCleared`, but I think the behaviour is different now.
-        // We should look at changing our tick to happen somewhere else if we see any behavioural problems.
+        // Core loop: strictly decoupled logic scheduler (native SWF FPS * speed)
+        // and display render scheduler (user display FPS + engine-level motion interpolation).
+        let now = Instant::now();
+        let mut next_logic_time: Option<Instant> = None;
         if matches!(self.loaded, LoadingState::Loaded) {
-            let new_time = Instant::now();
-            let dt = FloatDuration::from_std(new_time.duration_since(self.time));
+            let dt = FloatDuration::from_std(now.duration_since(self.time));
             if dt.as_millis() > 0.0 {
-                self.time = new_time;
+                self.time = now;
                 let speed = crate::aola_window::speed_multiplier();
+                ruffle_core::aola_motion_interp::set_speed_multiplier(speed);
                 let scaled_dt = FloatDuration::from_millis(dt.as_millis() * speed);
-                self.next_frame_time = self.player.get().map(|mut player| {
+                next_logic_time = self.player.get().map(|mut player| {
                     player.tick(scaled_dt);
                     let wait = player.time_til_next_frame();
                     let scaled_wait = if speed > 0.0 {
@@ -532,12 +587,46 @@ impl MainWindow {
                     } else {
                         wait
                     };
-                    new_time + scaled_wait
+                    now + scaled_wait
                 });
             }
         }
 
-        self.render_movie_if_needed();
+        let effective_fps = crate::aola_window::resolve_effective_render_fps(
+            self.gui.window(),
+            self.focused,
+            self.minimized || self.occluded,
+        );
+
+        let mut next_wakeup = next_logic_time;
+        if effective_fps == 0 {
+            let needs_logic_render = self.player.get().is_some_and(|p| p.needs_render());
+            if needs_logic_render && !self.minimized && !self.occluded && !self.redraw_pending {
+                self.movie_render_due = true;
+                self.redraw_pending = true;
+                self.gui.window().request_redraw();
+            }
+        } else {
+            let render_interval = std::time::Duration::from_secs_f64(1.0 / f64::from(effective_fps));
+            let due_for_render = now >= self.next_render_time;
+            let has_interp_work = ruffle_core::aola_motion_interp::has_active_motion_or_spine();
+            let needs_logic_render = self.player.get().is_some_and(|p| p.needs_render());
+            let pending_render = needs_logic_render || has_interp_work;
+            if !self.redraw_pending && due_for_render && pending_render && !self.minimized && !self.occluded {
+                self.movie_render_due = true;
+                self.redraw_pending = true;
+                self.gui.window().request_redraw();
+            } else if !self.redraw_pending && due_for_render && !pending_render {
+                self.next_render_time = now + render_interval;
+            }
+            if pending_render && !self.redraw_pending {
+                next_wakeup = Some(match next_wakeup {
+                    Some(t) => t.min(self.next_render_time),
+                    None => self.next_render_time,
+                });
+            }
+        }
+        self.next_frame_time = next_wakeup;
     }
 
     fn sync_ime_cursor_area(&self) {
@@ -562,7 +651,12 @@ impl MainWindow {
         }
 
         // Handling an event may have made the movie need rendering (on demand).
-        self.render_movie_if_needed();
+        // When decoupled high-FPS rendering is active, let the steady display cadence
+        // present it (avoids off-cadence renders with stale interpolation alpha).
+        if crate::aola_window::target_fps() == 0 {
+            ruffle_core::aola_motion_interp::set_render_alpha(1.0);
+            self.render_movie_if_needed();
+        }
         handled
     }
 
@@ -755,6 +849,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 start_fullscreen,
                 loaded,
                 minimized: false,
+                focused: true,
                 occluded: false,
                 mouse_pos: PhysicalPosition::new(0.0, 0.0),
                 mouse_move_pending: false,
@@ -763,6 +858,9 @@ impl ApplicationHandler<RuffleEvent> for App {
                 modifiers: Modifiers::default(),
                 time: Instant::now(),
                 next_frame_time: None,
+                next_render_time: Instant::now(),
+                redraw_pending: false,
+                movie_render_due: false,
                 event_loop_proxy,
             });
         }
@@ -895,16 +993,17 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
             (Some(main_window), RuffleEvent::AolaFrameRate(fps)) => {
                 crate::aola_window::set_target_fps(fps);
+                main_window.next_render_time = Instant::now();
                 if let Some(mut player) = main_window.player.get() {
-                    player.set_frame_rate_override(if fps == 0 {
-                        None
-                    } else {
-                        Some(f64::from(fps))
-                    });
+                    // Always keep Flash logic at native SWF FPS; never override logic rate.
+                    player.set_frame_rate_override(None);
                 }
             }
             (Some(_main_window), RuffleEvent::AolaSpeed(pct)) => {
                 crate::aola_window::set_speed_percent(pct);
+            }
+            (Some(main_window), RuffleEvent::AolaVsync(enabled)) => {
+                main_window.gui.set_vsync(enabled);
             }
             (Some(main_window), RuffleEvent::AolaSuperRes(mode)) => {
                 crate::aola_window::set_super_res_mode(mode);
@@ -912,6 +1011,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
 
             (Some(main_window), RuffleEvent::AolaReload) => {
+                ruffle_core::aola_motion_interp::mark_scene_cut();
                 main_window.gui.reload_movie();
             }
 

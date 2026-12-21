@@ -14,6 +14,7 @@ pub mod aola_local_appearance;
 pub mod aola_packet_tap;
 pub mod aola_battle_bg;
 pub mod aola_telemetry;
+pub mod aola_motion_interp;
 pub use display_object::{StageAlign, StageDisplayState, StageScaleMode};
 
 #[macro_use]

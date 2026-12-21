@@ -1677,18 +1677,20 @@ impl SpineAsset {
                     y: wy,
                 },
                 TransformMode::NoRotationOrReflection => {
-                    let s = pw.a * pw.a + pw.c * pw.c;
+                    let mut pa = pw.a;
+                    let mut pb = pw.b;
+                    let mut pc = pw.c;
+                    let mut pd = pw.d;
+                    let s = pa * pa + pc * pc;
                     let prx = if s > 0.0001 {
-                        let det = (pw.a * pw.d - pw.b * pw.c).abs() / s;
-                        let pa = pw.a;
-                        let pc = pw.c;
-                        let pb = -pc * det;
-                        let pd = pa * det;
-                        let r = pc.atan2(pa);
-                        let _ = (pb, pd);
-                        r
+                        let det = (pa * pd - pb * pc).abs() / s;
+                        pb = pc * det;
+                        pd = pa * det;
+                        pc.atan2(pa)
                     } else {
-                        0.0
+                        pa = 0.0;
+                        pc = 0.0;
+                        std::f32::consts::FRAC_PI_2 - pd.atan2(pb)
                     };
                     let rx = (l.rotation + l.shear_x).to_radians() - prx;
                     let ry = (l.rotation + 90.0 + l.shear_y).to_radians() - prx;
@@ -1697,10 +1699,10 @@ impl SpineAsset {
                     let cc = rx.sin() * l.scale_x;
                     let cd = ry.sin() * l.scale_y;
                     WorldBone {
-                        a: pw.a * ca + pw.b * cc,
-                        b: pw.a * cb + pw.b * cd,
-                        c: pw.c * ca + pw.d * cc,
-                        d: pw.c * cb + pw.d * cd,
+                        a: pa * ca - pb * cc,
+                        b: pa * cb - pb * cd,
+                        c: pc * ca + pd * cc,
+                        d: pc * cb + pd * cd,
                         x: wx,
                         y: wy,
                     }
@@ -1785,16 +1787,25 @@ impl SpineAsset {
         if ik.bones.len() == 1 {
             let bi = ik.bones[0];
             let p_world = self.bones[bi].parent.map(|pi| world[pi]);
-            let (pa, pb, pc, pd, px, py) = p_world.map_or((1.0, 0.0, 0.0, 1.0, 0.0, 0.0), |w| {
+            let (pa, pb, pc, pd, _px, _py) = p_world.map_or((1.0, 0.0, 0.0, 1.0, 0.0, 0.0), |w| {
                 (w.a, w.b, w.c, w.d, w.x, w.y)
             });
             let bx = world[bi].x;
             let by = world[bi].y;
             let dx = tx - bx;
             let dy = ty - by;
-            let target_world_rot = dy.atan2(dx).to_degrees();
-            let parent_rot = pc.atan2(pa).to_degrees();
-            let mut diff = target_world_rot - parent_rot - locals[bi].rotation;
+            let det = pa * pd - pb * pc;
+            if det.abs() < 1e-5 {
+                return;
+            }
+            // Inverse-transform world offset (dx, dy) into parent's local space so
+            // non-uniform parent scale (from chained compress/stretch IK) and
+            // reflection are handled accurately.
+            let idet = 1.0 / det;
+            let ldx = (pd * dx - pb * dy) * idet;
+            let ldy = (-pc * dx + pa * dy) * idet;
+            let target_local_rot = ldy.atan2(ldx).to_degrees();
+            let mut diff = target_local_rot - locals[bi].rotation - locals[bi].shear_x;
             while diff > 180.0 {
                 diff -= 360.0;
             }
@@ -1803,16 +1814,14 @@ impl SpineAsset {
             }
             locals[bi].rotation += diff * mix;
             if (ik.compress || ik.stretch) && self.bones[bi].length > 1e-4 {
-                let dist = (dx * dx + dy * dy).sqrt();
-                let parent_scale = (pa * pa + pc * pc).sqrt().max(1e-4);
-                let len = self.bones[bi].length * parent_scale;
-                let s = dist / len;
+                let local_dist = (ldx * ldx + ldy * ldy).sqrt();
+                let base_len = (self.bones[bi].length * locals[bi].scale_x.abs()).max(1e-4);
+                let s = local_dist / base_len;
                 if (ik.compress && s < 1.0) || (ik.stretch && s > 1.0) {
                     let target_sx = locals[bi].scale_x * s;
                     locals[bi].scale_x += (target_sx - locals[bi].scale_x) * mix;
                 }
             }
-            let _ = (pb, pd, px, py);
             self.update_bone_world(bi, locals, world);
             self.update_descendants(bi, locals, world);
             return;
@@ -2464,14 +2473,26 @@ impl SpineAsset {
         if custom_action && anim.is_none() {
             return false;
         }
+        crate::aola_motion_interp::mark_spine_active();
         let now = Instant::now();
+        let logic_fps = (crate::aola_motion_interp::logic_fps() as f32).clamp(12.0, 120.0);
+        let speed = crate::aola_motion_interp::speed_multiplier() as f32;
+        let high_fps = crate::aola_motion_interp::spine_high_fps();
+        let quantize = |t: f32| -> f32 {
+            if high_fps {
+                t
+            } else {
+                (t * logic_fps).floor() / logic_fps
+            }
+        };
+        let render_vsecs = crate::aola_motion_interp::render_virtual_time_secs() as f32;
         let time = if let Some(a) = anim {
             let dur = a.duration.max(0.001);
             if !align_bottom {
-                // `petmovie` breathing posters are continuous loops; use a monotonic
-                // per-asset clock so sub-MovieClip parent swaps across Flash frames
-                // never reset the Spine animation back to t=0 (pose jumping).
-                self.start_instant.elapsed().as_secs_f32() % dur
+                // `petmovie` breathing posters are continuous loops; drive from the unified
+                // present-time monotonic virtual clock so speed changes never jump and
+                // presentation stays 1:1 locked to display refresh.
+                quantize(render_vsecs) % dur
             } else if let Ok(mut states) = self.anim_state.lock() {
                 if states.len() > 64 {
                     states.clear();
@@ -2489,26 +2510,30 @@ impl SpineAsset {
                     entry.3 = now;
                 }
                 let is_modded = custom_action || key.matches(':').count() >= 2;
-                if anim_name.ends_with("_0") || (custom_action && anim_name.ends_with("_1")) {
-                    // Battle standing idle (`*_0`) is a continuous loop: drive from a
-                    // monotonic clock so dual-pet clones, summoned units, and modded pets
-                    // ALWAYS breathe smoothly without jumping back to frame 0.
-                    now.duration_since(entry.1).as_secs_f32() % dur
+                if anim_name.ends_with("_0") || anim_name.ends_with("_1") {
+                    // Battle standing idle (`*_0` or official H5 `1_1`/`2_1`) is a continuous loop:
+                    // drive from a monotonic high-FPS clock so battle pets ALWAYS animate smoothly
+                    // at full display refresh rate without being quantized by Flash stub frames.
+                    quantize(now.duration_since(entry.1).as_secs_f32() * speed) % dur
                 } else if is_modded {
                     // Modded battle pets must NOT sync to the source pet's mismatched Flash
                     // frame count, and must loop smoothly (never freeze on the last frame).
-                    now.duration_since(entry.1).as_secs_f32() % dur
+                    quantize(now.duration_since(entry.1).as_secs_f32() * speed) % dur
                 } else if let Some(f) = frame_idx {
-                    // Sync battle attack/hurt smoothly with Flash's 25fps frame index
-                    // + sub-frame interpolation for 60/120fps silkiness.
-                    let base_t = f.saturating_sub(1) as f32 / 25.0;
-                    let sub_t = now.duration_since(entry.3).as_secs_f32().min(1.0 / 25.0);
+                    // Sync battle attack/hurt smoothly with actual SWF logic FPS
+                    // + continuous sub-frame pose evaluation when Spine high-FPS is enabled.
+                    let base_t = f.saturating_sub(1) as f32 / logic_fps;
+                    let sub_t = if high_fps {
+                        (now.duration_since(entry.3).as_secs_f32() * speed).min(1.0 / logic_fps)
+                    } else {
+                        0.0
+                    };
                     (base_t + sub_t).min(dur)
                 } else {
-                    now.duration_since(entry.1).as_secs_f32() % dur
+                    quantize(now.duration_since(entry.1).as_secs_f32() * speed) % dur
                 }
             } else {
-                self.start_instant.elapsed().as_secs_f32() % dur
+                quantize(self.start_instant.elapsed().as_secs_f32() * speed) % dur
             }
         } else {
             0.0

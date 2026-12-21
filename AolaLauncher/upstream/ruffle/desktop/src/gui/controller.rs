@@ -111,7 +111,7 @@ impl GuiController {
         // Secondary windows (F1 control panel / mod workshop) share the main event loop & GPU queue.
         // Using blocking Fifo VSync on the secondary window stalls the main game window on every scroll/redraw.
         // Prefer non-blocking Mailbox/Immediate for secondary windows while keeping main window default.
-        let present_mode = if shared.is_some() {
+        let present_mode = if shared.is_some() || !crate::aola_window::vsync_enabled() {
             if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
                 wgpu::PresentMode::Mailbox
             } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
@@ -120,7 +120,7 @@ impl GuiController {
                 wgpu::PresentMode::Fifo
             }
         } else {
-            wgpu::PresentMode::default()
+            wgpu::PresentMode::Fifo
         };
         tracing::info!("Using surface format {:?} present_mode {:?}", surface_format, present_mode);
         let size = window.inner_size();
@@ -374,6 +374,39 @@ impl GuiController {
         PhysicalPosition::new(x / factor, y / factor + self.height_offset())
     }
 
+    pub fn set_vsync(&mut self, enabled: bool) {
+        let caps = self.surface.get_capabilities(&self.descriptors.adapter);
+        let desired = if enabled {
+            wgpu::PresentMode::Fifo
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        if self.present_mode == desired {
+            return;
+        }
+        self.present_mode = desired;
+        if self.size.width > 0 && self.size.height > 0 {
+            self.surface.configure(
+                &self.descriptors.device,
+                &wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format: self.surface_format,
+                    color_space: wgpu::SurfaceColorSpace::Auto,
+                    width: self.size.width,
+                    height: self.size.height,
+                    present_mode: self.present_mode,
+                    desired_maximum_frame_latency: 2,
+                    alpha_mode: Default::default(),
+                    view_formats: Default::default(),
+                },
+            );
+        }
+    }
+
     pub fn render(&mut self, player: Option<MutexGuard<Player>>) {
         #[cfg(windows)]
         if player.is_some(){crate::aola_mod_ui::play_cutin(&self.window);}
@@ -467,6 +500,7 @@ impl GuiController {
                     0.0
                 },
             );
+            crate::aola_window::show_perf_overlay(self.egui_winit.egui_ctx(), &self.window);
         });
         self.repaint_after = full_output
             .viewport_output

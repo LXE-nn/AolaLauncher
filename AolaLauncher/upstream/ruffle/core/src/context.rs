@@ -193,6 +193,9 @@ pub struct UpdateContext<'gc> {
     /// The instant at which the SWF was launched.
     pub start_time: Instant,
 
+    /// Monotonic local game clock in milliseconds scaled by game speed multiplier.
+    pub virtual_time_ms: f64,
+
     /// The instant at which the current update started.
     pub update_start: Instant,
 
