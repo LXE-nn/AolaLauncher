@@ -4,7 +4,7 @@
 
 ## 下载与使用（电脑端 v0.6 / 安卓端 v0.1）
 
-前往 [Releases](https://github.com/LXE-nn/AolaLauncher/releases) 下载最新 **0.6.0** 双端安装包：
+前往 [Releases](https://github.com/LXE-nn/AolaLauncher/releases) 下载最新 **0.6.0** 双端安装包：
 
 ### Windows 电脑端（v0.6）
 下载 XingQi-AolaLauncher-v0.6.0-win64.zip 解压后：
