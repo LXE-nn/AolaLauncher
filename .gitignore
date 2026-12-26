@@ -19,3 +19,18 @@
 *.log
 *.pdb
 cfg.tmp
+
+# Android build artifacts & signing keys
+/AolaLauncherAndroid/target/
+/AolaLauncherAndroid/dist-apk/
+/AolaLauncherAndroid/backup-*/
+/AolaLauncherAndroid/.tools/
+/AolaLauncherAndroid/android-app/.gradle/
+/AolaLauncherAndroid/android-app/build/
+/AolaLauncherAndroid/android-app/app/build/
+/AolaLauncherAndroid/android-app/app/src/main/jniLibs/
+/AolaLauncherAndroid/android-app/local.properties
+/AolaLauncherAndroid/android-app/keystore.properties
+*.keystore
+*.jks
+*.apk

@@ -57,6 +57,18 @@ struct MainWindow {
 }
 
 impl MainWindow {
+    /// Both event paths consume the same elapsed interval exactly once.
+    fn advance_player(player: &mut ruffle_core::Player, last: &mut Instant, now: Instant) -> Instant {
+        let dt = now.saturating_duration_since(*last);
+        let rate = crate::aola_window::speed_multiplier();
+        player.set_local_playback_rate(rate);
+        if !dt.is_zero() {
+            *last = now;
+            player.tick(FloatDuration::from_millis(dt.as_secs_f64() * 1000.0 * rate));
+        }
+        now + player.time_til_next_frame().div_f64(rate)
+    }
+
     pub fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         if tracing::enabled!(target: "aola_memory", tracing::Level::INFO)
             && matches!(&event, WindowEvent::KeyboardInput {
@@ -99,15 +111,7 @@ impl MainWindow {
                 if matches!(self.loaded, LoadingState::Loaded)
                     && let Some(player) = player_guard.as_deref_mut()
                 {
-                    let now_present = Instant::now();
-                    let dt = FloatDuration::from_std(now_present.duration_since(self.time));
-                    if dt.as_millis() > 0.0 {
-                        self.time = now_present;
-                        let speed = crate::aola_window::speed_multiplier();
-                        ruffle_core::aola_motion_interp::set_speed_multiplier(speed);
-                        let scaled_dt = FloatDuration::from_millis(dt.as_millis() * speed);
-                        player.tick(scaled_dt);
-                    }
+                    self.next_frame_time = Some(Self::advance_player(player, &mut self.time, Instant::now()));
                 }
                 let should_render_movie = std::mem::take(&mut self.movie_render_due)
                     || player_guard.as_ref().is_some_and(|p| p.needs_render());
@@ -129,7 +133,7 @@ impl MainWindow {
                     ruffle_core::aola_telemetry::record_render_us(t0.elapsed().as_micros() as u64);
                 }
                 self.gui.render(player_guard);
-                if effective_fps > 0 {
+                if effective_fps > 0 && should_render_movie {
                     let render_interval =
                         std::time::Duration::from_secs_f64(1.0 / f64::from(effective_fps));
                     let done = Instant::now();
@@ -571,26 +575,11 @@ impl MainWindow {
         // Core loop: strictly decoupled logic scheduler (native SWF FPS * speed)
         // and display render scheduler (user display FPS + engine-level motion interpolation).
         let now = Instant::now();
-        let mut next_logic_time: Option<Instant> = None;
-        if matches!(self.loaded, LoadingState::Loaded) {
-            let dt = FloatDuration::from_std(now.duration_since(self.time));
-            if dt.as_millis() > 0.0 {
-                self.time = now;
-                let speed = crate::aola_window::speed_multiplier();
-                ruffle_core::aola_motion_interp::set_speed_multiplier(speed);
-                let scaled_dt = FloatDuration::from_millis(dt.as_millis() * speed);
-                next_logic_time = self.player.get().map(|mut player| {
-                    player.tick(scaled_dt);
-                    let wait = player.time_til_next_frame();
-                    let scaled_wait = if speed > 0.0 {
-                        wait.div_f64(speed)
-                    } else {
-                        wait
-                    };
-                    now + scaled_wait
-                });
-            }
-        }
+        let next_logic_time = if matches!(self.loaded, LoadingState::Loaded) {
+            self.player.get().map(|mut player| Self::advance_player(&mut player, &mut self.time, now))
+        } else {
+            None
+        };
 
         let effective_fps = crate::aola_window::resolve_effective_render_fps(
             self.gui.window(),
@@ -994,13 +983,21 @@ impl ApplicationHandler<RuffleEvent> for App {
             (Some(main_window), RuffleEvent::AolaFrameRate(fps)) => {
                 crate::aola_window::set_target_fps(fps);
                 main_window.next_render_time = Instant::now();
-                if let Some(mut player) = main_window.player.get() {
-                    // Always keep Flash logic at native SWF FPS; never override logic rate.
-                    player.set_frame_rate_override(None);
-                }
+                // The game may have changed stage.frameRate since loading.
+                ruffle_core::aola_motion_interp::mark_scene_cut();
+                main_window.movie_render_due = true;
+                main_window.gui.window().request_redraw();
             }
-            (Some(_main_window), RuffleEvent::AolaSpeed(pct)) => {
-                crate::aola_window::set_speed_percent(pct);
+            (Some(main_window), RuffleEvent::AolaSpeed(pct)) => {
+                if matches!(main_window.loaded, LoadingState::Loaded)
+                    && let Some(mut player) = main_window.player.get()
+                {
+                    MainWindow::advance_player(&mut player, &mut main_window.time, Instant::now());
+                    crate::aola_window::set_speed_percent(pct);
+                    player.set_local_playback_rate(crate::aola_window::speed_multiplier());
+                } else {
+                    crate::aola_window::set_speed_percent(pct);
+                }
             }
             (Some(main_window), RuffleEvent::AolaVsync(enabled)) => {
                 main_window.gui.set_vsync(enabled);

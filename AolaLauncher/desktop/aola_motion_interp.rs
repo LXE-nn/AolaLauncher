@@ -26,6 +26,41 @@ pub const INTERP_OFF: u8 = 0;
 pub const INTERP_STANDARD: u8 = 1;
 pub const INTERP_ENHANCED: u8 = 2;
 
+/// Script time advances even when an ActionScript callback polls getTimer
+/// without returning to the outer player loop. Rate changes only affect future time.
+#[derive(Clone, Copy)]
+pub struct ScriptClock {
+    anchor: web_time::Instant,
+    base_ms: f64,
+    rate: f64,
+}
+
+impl ScriptClock {
+    pub fn new(anchor: web_time::Instant) -> Self {
+        Self { anchor, base_ms: 0.0, rate: speed_multiplier() }
+    }
+
+    fn at(self, now: web_time::Instant) -> f64 {
+        self.base_ms + now.saturating_duration_since(self.anchor).as_secs_f64() * 1000.0 * self.rate
+    }
+
+    pub fn set_rate(&mut self, now: web_time::Instant, rate: f64) {
+        if self.rate != rate && rate.is_finite() && rate > 0.0 {
+            self.base_ms = self.at(now);
+            self.anchor = now;
+            self.rate = rate;
+        }
+    }
+
+    pub fn millis(self) -> u32 {
+        self.at(web_time::Instant::now()) as u64 as u32
+    }
+}
+
+fn prune_due(count: usize, elapsed: u64) -> bool {
+    elapsed >= if count > PRUNE_THRESHOLD { 12 } else { 60 }
+}
+
 const MAX_CACHE_ENTRIES: usize = 4096;
 const PRUNE_THRESHOLD: usize = 3072;
 const STALE_LOGIC_FRAMES: u64 = 12;
@@ -79,7 +114,9 @@ pub fn interp_mode() -> u8 {
 #[inline]
 pub fn set_interp_mode(mode: u8) {
     let clamped = mode.min(INTERP_ENHANCED);
-    INTERP_MODE.store(clamped, Ordering::Relaxed);
+    if INTERP_MODE.swap(clamped, Ordering::Relaxed) != clamped {
+        mark_scene_cut();
+    }
     if clamped == INTERP_OFF {
         RENDER_ALPHA_BITS.store(1.0_f64.to_bits(), Ordering::Relaxed);
         ACTIVE_INTERP_COUNT.store(0, Ordering::Relaxed);
@@ -223,9 +260,7 @@ pub fn end_render_frame() {
         ACTIVE_INTERP_COUNT.store(cache.interpolated_this_render, Ordering::Relaxed);
         HAS_ACTIVE_MOTION.store(cache.moving_this_render, Ordering::Relaxed);
 
-        if cache.entries.len() > PRUNE_THRESHOLD
-            || logic_seq.saturating_sub(cache.last_prune_seq) >= 60
-        {
+        if prune_due(cache.entries.len(), logic_seq.saturating_sub(cache.last_prune_seq)) {
             let epoch = cache.scene_epoch;
             cache.entries.retain(|_, e| {
                 e.scene_epoch == epoch
@@ -442,11 +477,11 @@ thread_local! {
 #[inline]
 fn display_object_kind_tag<'gc>(this: DisplayObject<'gc>) -> u8 {
     match this {
-        DisplayObject::MovieClip(_) => 1,
+        DisplayObject::MovieClip(mc) if !mc.forced_button_mode() => 1,
         DisplayObject::Bitmap(_) => 2,
         DisplayObject::Graphic(_) => 3,
         DisplayObject::MorphShape(_) => 4,
-        DisplayObject::Avm1Button(_) | DisplayObject::Avm2Button(_) => 5,
+        DisplayObject::Avm1Button(_) | DisplayObject::Avm2Button(_) => 0,
         DisplayObject::LoaderDisplay(_) => 6,
         _ => 0,
     }
@@ -791,6 +826,27 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn script_clock_preserves_history() {
+        let start = web_time::Instant::now();
+        let mut clock = ScriptClock { anchor: start, base_ms: 0.0, rate: 1.0 };
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        assert!(clock.at(at(11)) > clock.at(at(10)));
+        clock.set_rate(at(10000), 2.0);
+        assert_eq!(clock.at(at(10000)), 10000.0);
+        clock.set_rate(at(11000), 0.5);
+        assert_eq!(clock.at(at(12000)), 12500.0);
+    }
+
+    #[test]
+    fn prune_at_most_once_per_interval() {
+        assert!(!prune_due(MAX_CACHE_ENTRIES, 0));
+        assert!(!prune_due(MAX_CACHE_ENTRIES, 11));
+        assert!(prune_due(MAX_CACHE_ENTRIES, 12));
+        assert!(!prune_due(100, 59));
+        assert!(prune_due(100, 60));
     }
 
     #[test]

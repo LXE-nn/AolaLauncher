@@ -352,13 +352,25 @@ pub struct SpineAsset {
     locked_target: Mutex<HashMap<(usize, String), (f32, f32, f32, f32)>>,
     /// Per-instance animation playback tracker: `(last_anim, anim_start, last_frame, frame_at)`
     /// so battle attack animations start at t=0 and stay 1:1 synced with Flash frame indices.
-    anim_state: Mutex<HashMap<usize, (String, Instant, Option<u32>, Instant)>>,
+    anim_state: Mutex<HashMap<usize, (String, f64, Option<u32>, f64)>>,
     default_anim: String,
     setup_bounds: (f32, f32, f32, f32),
     pages: Vec<AtlasPage>,
     portrait_factor: f32,
     battle_factor: f32,
-    start_instant: Instant,
+}
+
+fn loop_sample(elapsed: f64, duration: f32, fps: f64, smooth: bool) -> f32 {
+    let t = if smooth { elapsed } else { (elapsed * fps).floor() / fps };
+    (t % f64::from(duration)) as f32
+}
+
+#[test]
+fn long_session_spine_sampling() {
+    let sample = |t| loop_sample(t, 3.0, 25.0, true);
+    assert_eq!(sample(10.0), 1.0);
+    assert!((sample(86400.001) - 0.001).abs() < 0.00001);
+    assert_eq!(loop_sample(1.01, 3.0, 25.0, false), 1.0);
 }
 
 fn parse_hex_color(s: &str) -> [f32; 4] {
@@ -1620,7 +1632,6 @@ impl SpineAsset {
             pages,
             portrait_factor: root["skeleton"]["portraitScale"].as_f64().unwrap_or(1.0).clamp(0.5, 1.6) as f32,
             battle_factor: root["skeleton"]["battleScale"].as_f64().unwrap_or(1.0).clamp(0.5, 1.6) as f32,
-            start_instant: Instant::now(),
         };
         let anim_names: Vec<String> = asset.animations.keys().cloned().collect();
         for name in anim_names {
@@ -2474,25 +2485,14 @@ impl SpineAsset {
             return false;
         }
         crate::aola_motion_interp::mark_spine_active();
-        let now = Instant::now();
-        let logic_fps = (crate::aola_motion_interp::logic_fps() as f32).clamp(12.0, 120.0);
-        let speed = crate::aola_motion_interp::speed_multiplier() as f32;
+        let now = crate::aola_motion_interp::render_virtual_time_secs();
+        let logic_fps = crate::aola_motion_interp::logic_fps();
         let high_fps = crate::aola_motion_interp::spine_high_fps();
-        let quantize = |t: f32| -> f32 {
-            if high_fps {
-                t
-            } else {
-                (t * logic_fps).floor() / logic_fps
-            }
-        };
-        let render_vsecs = crate::aola_motion_interp::render_virtual_time_secs() as f32;
         let time = if let Some(a) = anim {
             let dur = a.duration.max(0.001);
+            let sample = |elapsed| loop_sample(elapsed, dur, logic_fps, high_fps);
             if !align_bottom {
-                // `petmovie` breathing posters are continuous loops; drive from the unified
-                // present-time monotonic virtual clock so speed changes never jump and
-                // presentation stays 1:1 locked to display refresh.
-                quantize(render_vsecs) % dur
+                sample(now)
             } else if let Ok(mut states) = self.anim_state.lock() {
                 if states.len() > 64 {
                     states.clear();
@@ -2500,7 +2500,7 @@ impl SpineAsset {
                 let entry = states
                     .entry(instance_id)
                     .or_insert_with(|| (anim_name.to_string(), now, frame_idx, now));
-                if entry.0 != anim_name {
+                if entry.0 != anim_name || now < entry.1 || now < entry.3 {
                     entry.0 = anim_name.to_string();
                     entry.1 = now;
                     entry.2 = frame_idx;
@@ -2510,30 +2510,17 @@ impl SpineAsset {
                     entry.3 = now;
                 }
                 let is_modded = custom_action || key.matches(':').count() >= 2;
-                if anim_name.ends_with("_0") || anim_name.ends_with("_1") {
-                    // Battle standing idle (`*_0` or official H5 `1_1`/`2_1`) is a continuous loop:
-                    // drive from a monotonic high-FPS clock so battle pets ALWAYS animate smoothly
-                    // at full display refresh rate without being quantized by Flash stub frames.
-                    quantize(now.duration_since(entry.1).as_secs_f32() * speed) % dur
-                } else if is_modded {
-                    // Modded battle pets must NOT sync to the source pet's mismatched Flash
-                    // frame count, and must loop smoothly (never freeze on the last frame).
-                    quantize(now.duration_since(entry.1).as_secs_f32() * speed) % dur
+                if is_modded || anim_name.ends_with("_0") || anim_name.ends_with("_1") {
+                    sample(now - entry.1)
                 } else if let Some(f) = frame_idx {
-                    // Sync battle attack/hurt smoothly with actual SWF logic FPS
-                    // + continuous sub-frame pose evaluation when Spine high-FPS is enabled.
-                    let base_t = f.saturating_sub(1) as f32 / logic_fps;
-                    let sub_t = if high_fps {
-                        (now.duration_since(entry.3).as_secs_f32() * speed).min(1.0 / logic_fps)
-                    } else {
-                        0.0
-                    };
-                    (base_t + sub_t).min(dur)
+                    let base = f64::from(f.saturating_sub(1)) / logic_fps;
+                    let sub = if high_fps { (now - entry.3).clamp(0.0, 1.0 / logic_fps) } else { 0.0 };
+                    (base + sub).min(f64::from(dur)) as f32
                 } else {
-                    quantize(now.duration_since(entry.1).as_secs_f32() * speed) % dur
+                    sample(now - entry.1)
                 }
             } else {
-                quantize(self.start_instant.elapsed().as_secs_f32() * speed) % dur
+                sample(now)
             }
         } else {
             0.0

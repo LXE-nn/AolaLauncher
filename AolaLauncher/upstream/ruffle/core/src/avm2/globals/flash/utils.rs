@@ -20,7 +20,7 @@ pub fn get_timer<'gc>(
     _this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok((activation.context.virtual_time_ms as u32).into())
+    Ok(activation.context.script_clock.millis().into())
 }
 
 /// Implements `flash.utils.setInterval`

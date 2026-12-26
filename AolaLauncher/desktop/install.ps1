@@ -317,3 +317,17 @@ Add-Integration 'desktop/src/gui/controller.rs' '        self.render_window(play
         if player.is_some(){crate::aola_mod_ui::play_cutin(&self.window);}
         self.render_window(player, None);
 '@
+
+# Keep the Ruffle motion module synchronized with the desktop source.
+foreach ($check in @(
+    @('core/src/lib.rs','pub mod aola_motion_interp;'),
+    @('desktop/src/app.rs','fn advance_player('),
+    @('core/src/player.rs','pub fn set_local_playback_rate('),
+    @('core/src/display_object.rs','aola_motion_interp::resolve_render_transform'),
+    @('core/src/context.rs','pub script_clock:')
+)) {
+    if (![IO.File]::ReadAllText((Join-Path $upstream $check[0])).Contains($check[1])) {
+        throw "Missing patched Ruffle file $($check[0]). Restore the project source snapshot before building."
+    }
+}
+Copy-Item -LiteralPath "$PSScriptRoot/aola_motion_interp.rs" -Destination "$upstream/core/src/aola_motion_interp.rs"

@@ -194,7 +194,7 @@ pub struct UpdateContext<'gc> {
     pub start_time: Instant,
 
     /// Monotonic local game clock in milliseconds scaled by game speed multiplier.
-    pub virtual_time_ms: f64,
+    pub script_clock: crate::aola_motion_interp::ScriptClock,
 
     /// The instant at which the current update started.
     pub update_start: Instant,

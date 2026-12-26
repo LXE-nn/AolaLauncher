@@ -1,0 +1,52 @@
+[package]
+name = "xingqi_android"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[lib]
+name = "xingqi_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = { workspace = true }
+bytemuck = { workspace = true }
+chrono = { workspace = true }
+cpal = { workspace = true }
+egui = { workspace = true }
+egui-wgpu = { workspace = true, features = ["winit"] }
+egui-winit = { workspace = true }
+egui_extras = { workspace = true, default-features = false, features = ["image"] }
+fontdb = "0.23"
+futures = { workspace = true }
+image = { workspace = true, features = ["png", "jpeg"] }
+reqwest = { workspace = true, default-features = false, features = ["rustls", "cookies", "charset", "http2", "blocking"] }
+ruffle_common = { path = "../core/common" }
+ruffle_core = { path = "../core", features = ["audio", "mp3", "aac", "nellymoser", "default_compatibility_rules", "egui", "lzma"] }
+ruffle_frontend_utils = { path = "../frontend-utils", default-features = false, features = ["cpal", "fs", "navigator", "rustls-tls"] }
+ruffle_render = { path = "../render" }
+ruffle_render_wgpu = { path = "../render/wgpu" }
+ruffle_video_software = { path = "../video/software" }
+serde_json = "1"
+swf = { path = "../swf" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs"] }
+tracing = { workspace = true }
+url = { workspace = true }
+wgpu = { workspace = true }
+winit = { version = "0.30.13", features = ["android-game-activity"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.1", features = ["game-activity"] }
+android_logger = "0.14"
+jni = "0.21.1"
+jni22 = { package = "jni", version = "0.22.4", default-features = false }
+libc = "0.2"
+log = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-platform-verifier = "0.7.1"
+
+[lints]
+workspace = true

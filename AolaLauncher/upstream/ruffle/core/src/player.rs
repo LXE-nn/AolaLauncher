@@ -395,6 +395,7 @@ pub struct Player {
 
     /// The instant at which the SWF was launched.
     start_time: Instant,
+    script_clock: crate::aola_motion_interp::ScriptClock,
 
     /// Monotonic local game clock in milliseconds (scaled by game speed multiplier).
     virtual_time_ms: f64,
@@ -760,6 +761,11 @@ impl Player {
             bmd_heap_bytes,
             bmd_mapped_bytes,
         )
+    }
+
+    pub fn set_local_playback_rate(&mut self, rate: f64) {
+        self.script_clock.set_rate(Instant::now(), rate);
+        crate::aola_motion_interp::set_speed_multiplier(rate);
     }
 
     pub fn tick(&mut self, dt: FloatDuration) {
@@ -2786,7 +2792,7 @@ impl Player {
                 avm2,
                 external_interface,
                 start_time: this.start_time,
-                virtual_time_ms: this.virtual_time_ms,
+                script_clock: this.script_clock,
                 update_start: Instant::now(),
                 max_execution_duration: this.max_execution_duration,
                 focus_tracker: stage.focus_tracker(),
@@ -3548,6 +3554,7 @@ impl PlayerBuilder {
                 frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
                 start_time: Instant::now(),
+                script_clock: crate::aola_motion_interp::ScriptClock::new(Instant::now()),
                 virtual_time_ms: 0.0,
                 time_offset: 0,
                 time_til_next_timer: None,
